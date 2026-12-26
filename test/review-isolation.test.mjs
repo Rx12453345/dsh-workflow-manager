@@ -3201,7 +3201,7 @@ test('unload stops a janitor started after the startup controller has already fi
  * `childId`; the legacy `start` handle carries its `id`. Both must resolve to the same binding.
  */
 function controlledReview(t, api, parentSessionId, settings = {}) {
-  const { native = false, continuable = true } = settings
+  const { native = false, continuable = true, isolation } = settings
   const project = makeProject(t)
   const started = { resolve: null }
   const startedPromise = new Promise(resolve => {
@@ -3266,6 +3266,7 @@ function controlledReview(t, api, parentSessionId, settings = {}) {
     config: { bar: 8, independent: true },
     retryDelayMs: 0,
     maxAttempts: 1,
+    ...(isolation === undefined ? {} : { isolation }),
   }
   return {
     project,
@@ -3314,6 +3315,7 @@ test('runReview binds the approval scope to the started reviewer child and relea
     let childId
     let childExec
     let live
+    let canonicalWork
     try {
       // Let the start call return so the legacy path has a handle to bind.
       await new Promise(resolve => setTimeout(resolve, 0))
@@ -3322,6 +3324,10 @@ test('runReview binds the approval scope to the started reviewer child and relea
       childExec = childExecFor(review.project, parentSessionId, childId)
       live = findReviewScopeForExec(childExec)
       assert.ok(live, `${api}: the review copy is a live scope while the child runs`)
+      // The snapshot copy is removed before `runReview` resolves, so the canonical native path of
+      // the prompt spelling must be captured while it is live. `displayWorkDir` is the spelling the
+      // reviewer prompt gave the child; the assertion below ties it to the outcome's workspace.
+      canonicalWork = realpathSync.native(live.displayWorkDir)
       assert.equal(live.parentSessionId, parentSessionId)
       assert.equal(live.childSessionId, childId)
 
@@ -3350,10 +3356,86 @@ test('runReview binds the approval scope to the started reviewer child and relea
     // gone, so a leaked entry must be seen here to prove `finally` really released it.
     assert.equal(activeReviewScopeCount(), scopesBefore, `${api}: the scope entry is released`)
     assert.equal(outcome.ok, true, `${api}: the controlled child completes`)
-    assert.equal(live.workDir, outcome.isolation.reviewerWorkspace)
+    // The live scope carries two spellings of the same copy: `workDir` is the canonical native
+    // realpath used for containment, while `displayWorkDir` is the prompt spelling the reviewer
+    // child was given (the host temp root may be an 8.3/long-path alias on Windows). Compare each
+    // against its own source rather than assuming the two spellings are byte-identical: the prompt
+    // spelling must equal the workspace the review reported, and `workDir` must be the native
+    // realpath of that same spelling, captured above while the copy still existed.
+    assert.equal(
+      live.displayWorkDir,
+      outcome.isolation.reviewerWorkspace,
+      `${api}: the prompt spelling is kept for the approval environment`,
+    )
+    assert.equal(
+      live.workDir,
+      canonicalWork,
+      `${api}: containment uses the canonical native copy`,
+    )
     assert.equal(findReviewScopeForExec(childExec), null, `${api}: the scope is released`)
     assert.equal(review.calls.disposed, 1)
   }
+})
+
+test('runReview keeps the prompt spelling in displayWorkDir while the live scope holds the canonical copy', async t => {
+  const project = makeProject(t)
+  const realTemp = makeHolder(t, 'wf-iso-alias-real-')
+  const holder = mkdtempSync(join(tmpdir(), 'wf-iso-alias-link-'))
+  const aliasTemp = join(holder, 'temp')
+  let linked = false
+  try {
+    symlinkSync(realTemp, aliasTemp, process.platform === 'win32' ? 'junction' : 'dir')
+    linked = true
+  } catch {
+    linked = false
+  }
+  t.after(() => {
+    try {
+      if (linked) {
+        if (process.platform === 'win32') rmdirSync(aliasTemp)
+        else rmSync(aliasTemp, { force: true })
+      }
+    } catch {
+      // best effort; never recurse through the link
+    }
+    try {
+      rmSync(holder, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  if (!linked) return // this host refuses directory links; there is no alias to exercise
+
+  const parentSessionId = 'parent-alias-scope'
+  const review = controlledReview(t, 'startActivation', parentSessionId, {
+    isolation: { tempRoot: aliasTemp },
+  })
+  const scopesBefore = activeReviewScopeCount()
+  const promise = review.run()
+  await review.started
+  let childExec
+  let live
+  let canonicalWork
+  try {
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const childId = review.calls.spec.childId
+    childExec = childExecFor(review.project, parentSessionId, childId)
+    live = findReviewScopeForExec(childExec)
+    assert.ok(live, 'the aliased snapshot review binds a live scope')
+    // Capture the canonical native path while the snapshot copy still exists; the review removes
+    // it before resolving, so a realpath afterwards would ENOENT.
+    canonicalWork = realpathSync.native(live.displayWorkDir)
+  } finally {
+    review.finish('completed')
+  }
+  const outcome = await promise
+  assert.equal(outcome.ok, true, `the review on an aliased temp root completes: ${outcome.reason ?? ''}`)
+  const promptSpelling = outcome.isolation.reviewerWorkspace
+  assert.notEqual(promptSpelling, canonicalWork, 'the fixture must actually be using an aliased temp root')
+  assert.equal(live.displayWorkDir, promptSpelling, 'the prompt spelling is kept for the approval environment')
+  assert.equal(live.workDir, canonicalWork, 'containment uses the canonical native copy')
+  assert.equal(activeReviewScopeCount(), scopesBefore, 'the aliased scope is released')
+  assert.equal(findReviewScopeForExec(childExec), null, 'the aliased scope is released')
 })
 
 test('a failed or cancelled reviewer child never leaves its approval scope behind', async t => {

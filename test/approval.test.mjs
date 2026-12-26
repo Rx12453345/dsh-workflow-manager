@@ -3196,7 +3196,11 @@ test('the real project gate configuration stays authoritative over the reviewer 
   const normal = makeExec({ name: 'write', arguments: { path: 'notes.md', content: 'hi' }, cwd: fixture.work })
   const normalState = resolveApprovalState(normal, {}, { defaults: DEFAULTS })
   assert.equal(normalState.reviewScope, null)
-  assert.equal(normalState.projectDir, realpathSync.native(fixture.work))
+  // A normal agent's projectDir is the session cwd as the host spelled it, which on Windows may be
+  // an 8.3 short name while the native realpath returns the long name of the same directory. Compare
+  // canonical native paths on BOTH sides: this still proves the normal agent is scoped to the copy
+  // itself (not mapped to the real review project).
+  assert.equal(realpathSync.native(normalState.projectDir), realpathSync.native(fixture.work))
   assert.equal(normalState.active, false)
 })
 

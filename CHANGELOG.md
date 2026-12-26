@@ -3,7 +3,7 @@
 All notable changes to this project are documented here.
 Entries are grouped by the date the work landed; the version line is the one recorded in `package.json`.
 
-Version recorded in `package.json`: **0.5.4**.
+Version recorded in `package.json`: **0.5.4.1**.
 
 `0.3.0` is the **recovered checkout**: the tree rebuilt from the session logs (see
 [`docs/RECOVERY.md`](docs/RECOVERY.md)) plus the P3 changes. It was **deployed as 0.3.0 on
@@ -19,6 +19,34 @@ Deployment is not uniform: a `file:` dependency is a **copy, not a symlink**, so
 live until it has been synced and DSH restarted.
 
 ---
+
+## [0.5.4.1] — 2026-12-26
+
+### Fixed — Windows CI test portability for 8.3 short-name/long-path aliases (test-only)
+
+- **Two 0.5.4 tests compared raw path spellings.** On GitHub's Windows runners the host temp/session
+  path can be spelled with an 8.3 short name (`C:\Users\RUNNER~1`) while `realpathSync.native`
+  returns the long name (`C:\Users\runneradmin`). CI run 51964596796 (commit `0e46579`) failed only
+  the unit suite on Node 22 and Node 24 because of these comparisons. Production behavior is
+  unchanged; no production code changed.
+  - `test/approval.test.mjs`: the normal-agent assertion now compares
+    `realpathSync.native(normalState.projectDir)` with `realpathSync.native(fixture.work)`. It still
+    proves the normal agent is scoped to the copy itself — `reviewScope` is null, the copy's own
+    gate config is absent (`active: false`), and the canonical directory is the copy, not the real
+    project.
+  - `test/review-isolation.test.mjs`: the scope lifecycle test now asserts that `displayWorkDir`
+    equals the prompt spelling reported in `outcome.isolation.reviewerWorkspace`, and that
+    `workDir` equals the native realpath of that spelling, captured while the copy was live (the
+    review deletes the copy before resolving). A new deterministic test runs `runReview` with an
+    aliased `isolation.tempRoot` (a directory junction/symlink, skipped only where the host refuses
+    directory links) and proves the same canonical `workDir` versus prompt `displayWorkDir`
+    distinction and scope release without depending on a runner that has 8.3 aliases.
+- **Verification and version.** `package.json` is `0.5.4.1` (engines and peer ranges unchanged).
+  `node run-unit-tests.mjs`: **861 tests, 859 pass, 0 fail, 2 skipped** (the existing sandbox-only
+  pipe/browser skips). `run-config-check.mjs` and `run-smoke-test.mjs` pass. The covering approval
+  (80/80) and isolation (24/24) mutation harnesses pass with sources restored byte-for-byte. This
+  is a repository-side hotfix: the 0.5.4 live deployment/acceptance status is not changed or
+  claimed here, and a new CI run on the pushed hotfix commit remains the final confirmation.
 
 ## [0.5.4] — 2026-12-26
 
