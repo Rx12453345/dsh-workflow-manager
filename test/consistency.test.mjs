@@ -198,8 +198,15 @@ test('runReview refuses every value the writer refuses, and starts no child', as
       return {
         result: Promise.resolve({
           stopReason: 'completed',
-          structured: { perDimension: DEFAULT_DIMENSIONS.map(d => ({ dimension: d, score: 10 })), issues: [] },
-          output: [],
+          output: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                perDimension: DEFAULT_DIMENSIONS.map(d => ({ dimension: d, score: 10 })),
+                issues: [],
+              }),
+            },
+          ],
         }),
         dispose: async () => {},
       }

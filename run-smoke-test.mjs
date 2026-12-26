@@ -360,20 +360,26 @@ try {
       return {
         result: Promise.resolve({
           stopReason: 'completed',
-          structured: {
-            perDimension: [
-              'correctness',
-              'build',
-              'tests',
-              'regressions',
-              'archFit',
-              'legibility',
-              'scope',
-            ].map(dimension => ({ dimension, score: 9, rationale: 'verified' })),
-            issues: [],
-            verified: ['ran the test suite'],
-          },
-          output: [],
+          // CURRENT-alpha host shape (0.4.0-alpha.2): final text blocks only, no
+          // `structured` field; the fake advertises no outputSchema capability.
+          output: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                perDimension: [
+                  'correctness',
+                  'build',
+                  'tests',
+                  'regressions',
+                  'archFit',
+                  'legibility',
+                  'scope',
+                ].map(dimension => ({ dimension, score: 9, rationale: 'verified' })),
+                issues: [],
+                verified: ['ran the test suite'],
+              }),
+            },
+          ],
         }),
         dispose: async () => {
           reviewDisposed += 1
@@ -413,7 +419,21 @@ try {
   check('the overall score is recomputed from the dimensions', review.verdict?.overall === 9)
   check('the reviewer ran on the spawn provider', reviewRequest?.provider === 'spawn')
   check('the reviewer received the calling agent as parent', reviewRequest?.request?.parent?.id === 'agent-1')
-  check('the reviewer was asked for structured output', reviewRequest?.request?.outputSchema !== undefined)
+  check(
+    'the current-alpha request omits the removed outputSchema field',
+    reviewRequest?.request !== null &&
+      typeof reviewRequest?.request === 'object' &&
+      Object.hasOwn(reviewRequest.request, 'outputSchema') === false,
+    JSON.stringify(Object.keys(reviewRequest?.request ?? {})),
+  )
+  const reviewPrompt = reviewRequest?.request?.prompt?.[0]?.text ?? ''
+  check(
+    'the current-alpha prompt embeds the JSON-only final-response contract',
+    /## Required final response/.test(reviewPrompt) &&
+      /ONE raw JSON object and nothing else/.test(reviewPrompt) &&
+      /`perDimension`, `issues`/.test(reviewPrompt) &&
+      /`where`, `what`, `fix`, `severity`, `reachable`, `reach`/.test(reviewPrompt),
+  )
   check('the reviewer child was disposed', reviewDisposed === 1)
   check(
     'the review result is lossless JSON',
@@ -425,19 +445,27 @@ try {
     start: async () => ({
       result: Promise.resolve({
         stopReason: 'completed',
-        structured: {
-          perDimension: [
-            'correctness',
-            'build',
-            'tests',
-            'regressions',
-            'archFit',
-            'legibility',
-            'scope',
-          ].map(dimension => ({ dimension, score: dimension === 'correctness' ? 2 : 10, rationale: '' })),
-          issues: [],
-        },
-        output: [],
+        output: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              perDimension: [
+                'correctness',
+                'build',
+                'tests',
+                'regressions',
+                'archFit',
+                'legibility',
+                'scope',
+              ].map(dimension => ({
+                dimension,
+                score: dimension === 'correctness' ? 2 : 10,
+                rationale: '',
+              })),
+              issues: [],
+            }),
+          },
+        ],
       }),
       dispose: async () => {},
     }),
@@ -519,25 +547,29 @@ try {
           start: async () => ({
             result: Promise.resolve({
               stopReason: 'completed',
-              structured: {
-                perDimension: [
-                  'correctness',
-                  'build',
-                  'tests',
-                  'regressions',
-                  'archFit',
-                  'legibility',
-                  'scope',
-                ].map(dimension => ({
-                  dimension,
-                  // 9 everywhere: exactly the project's bar, so the mean is 9.0 and the
-                  // review passes at 9 while it would also have passed at the default 8.
-                  score: 9,
-                  rationale: '',
-                })),
-                issues: [],
-              },
-              output: [],
+              output: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    perDimension: [
+                      'correctness',
+                      'build',
+                      'tests',
+                      'regressions',
+                      'archFit',
+                      'legibility',
+                      'scope',
+                    ].map(dimension => ({
+                      dimension,
+                      // 9 everywhere: exactly the project's bar, so the mean is 9.0 and the
+                      // review passes at 9 while it would also have passed at the default 8.
+                      score: 9,
+                      rationale: '',
+                    })),
+                    issues: [],
+                  }),
+                },
+              ],
             }),
             dispose: async () => {},
           }),
@@ -584,23 +616,27 @@ try {
             start: async () => ({
               result: Promise.resolve({
                 stopReason: 'completed',
-                structured: {
-                  perDimension: [
-                    'correctness',
-                    'build',
-                    'tests',
-                    'regressions',
-                    'archFit',
-                    'legibility',
-                    'scope',
-                  ].map(dimension => ({
-                    dimension,
-                    score: dimension === 'correctness' ? 2 : 10,
-                    rationale: '',
-                  })),
-                  issues: [],
-                },
-                output: [],
+                output: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      perDimension: [
+                        'correctness',
+                        'build',
+                        'tests',
+                        'regressions',
+                        'archFit',
+                        'legibility',
+                        'scope',
+                      ].map(dimension => ({
+                        dimension,
+                        score: dimension === 'correctness' ? 2 : 10,
+                        rationale: '',
+                      })),
+                      issues: [],
+                    }),
+                  },
+                ],
               }),
               dispose: async () => {},
             }),

@@ -1163,20 +1163,24 @@ test('record-review applies a review that this session DID run, and only via tha
           return {
             result: Promise.resolve({
               stopReason: 'completed',
-              structured: {
-                perDimension: [
-                  'correctness',
-                  'build',
-                  'tests',
-                  'regressions',
-                  'archFit',
-                  'legibility',
-                  'scope',
-                ].map(dimension => ({ dimension, score: 9, rationale: 'verified' })),
-                issues: [],
-                verified: ['ran the suite'],
-              },
-              output: [],
+              output: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    perDimension: [
+                      'correctness',
+                      'build',
+                      'tests',
+                      'regressions',
+                      'archFit',
+                      'legibility',
+                      'scope',
+                    ].map(dimension => ({ dimension, score: 9, rationale: 'verified' })),
+                    issues: [],
+                    verified: ['ran the suite'],
+                  }),
+                },
+              ],
             }),
             dispose: async () => {},
           }
@@ -1217,19 +1221,29 @@ test('a FAIL from the review leaves the feature open and counts the attempt', as
         start: async () => ({
           result: Promise.resolve({
             stopReason: 'completed',
-            structured: {
-              perDimension: [
-                'correctness',
-                'build',
-                'tests',
-                'regressions',
-                'archFit',
-                'legibility',
-                'scope',
-              ].map(dimension => ({ dimension, score: dimension === 'correctness' ? 2 : 9, rationale: '' })),
-              issues: [{ where: 'a.js:1', what: 'wrong', fix: 'fix it', severity: 'blocker' }],
-            },
-            output: [],
+            output: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  perDimension: [
+                    'correctness',
+                    'build',
+                    'tests',
+                    'regressions',
+                    'archFit',
+                    'legibility',
+                    'scope',
+                  ].map(dimension => ({
+                    dimension,
+                    score: dimension === 'correctness' ? 2 : 9,
+                    rationale: '',
+                  })),
+                  issues: [
+                    { where: 'a.js:1', what: 'wrong', fix: 'fix it', severity: 'blocker' },
+                  ],
+                }),
+              },
+            ],
           }),
           dispose: async () => {},
         }),
@@ -1273,19 +1287,23 @@ test('a PASS is refused when the files changed after the review', async () => {
         start: async () => ({
           result: Promise.resolve({
             stopReason: 'completed',
-            structured: {
-              perDimension: [
-                'correctness',
-                'build',
-                'tests',
-                'regressions',
-                'archFit',
-                'legibility',
-                'scope',
-              ].map(dimension => ({ dimension, score: 9, rationale: '' })),
-              issues: [],
-            },
-            output: [],
+            output: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  perDimension: [
+                    'correctness',
+                    'build',
+                    'tests',
+                    'regressions',
+                    'archFit',
+                    'legibility',
+                    'scope',
+                  ].map(dimension => ({ dimension, score: 9, rationale: '' })),
+                  issues: [],
+                }),
+              },
+            ],
           }),
           dispose: async () => {},
         }),
@@ -1383,19 +1401,23 @@ function reviewRig(options, exec, score = 9, issues = []) {
       start: async () => ({
         result: Promise.resolve({
           stopReason: 'completed',
-          structured: {
-            perDimension: [
-              'correctness',
-              'build',
-              'tests',
-              'regressions',
-              'archFit',
-              'legibility',
-              'scope',
-            ].map(dimension => ({ dimension, score, rationale: '' })),
-            issues,
-          },
-          output: [],
+          output: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                perDimension: [
+                  'correctness',
+                  'build',
+                  'tests',
+                  'regressions',
+                  'archFit',
+                  'legibility',
+                  'scope',
+                ].map(dimension => ({ dimension, score, rationale: '' })),
+                issues,
+              }),
+            },
+          ],
         }),
         dispose: async () => {},
       }),

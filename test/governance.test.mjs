@@ -708,19 +708,23 @@ function reviewRig(dir, options = {}) {
         return {
           result: Promise.resolve({
             stopReason: 'completed',
-            structured: {
-              perDimension: [
-                'correctness',
-                'build',
-                'tests',
-                'regressions',
-                'archFit',
-                'legibility',
-                'scope',
-              ].map(dimension => ({ dimension, score: 9, rationale: '' })),
-              issues: [],
-            },
-            output: [],
+            output: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  perDimension: [
+                    'correctness',
+                    'build',
+                    'tests',
+                    'regressions',
+                    'archFit',
+                    'legibility',
+                    'scope',
+                  ].map(dimension => ({ dimension, score: 9, rationale: '' })),
+                  issues: [],
+                }),
+              },
+            ],
           }),
           dispose: async () => {},
         }

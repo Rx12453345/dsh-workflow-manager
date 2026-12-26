@@ -156,14 +156,29 @@ still only source-level for the **new** controls is the nine-item B5.4 walkthrou
 **lost-update** re-test — change approval strength and then risk threshold within one round-trip,
 refresh, and confirm both are the new values (NEXT-STEPS.md:2117–2143).
 
-### Structured-output enforcement
-`workflow_review` passes an `outputSchema` through the service API, so the reviewer is forced to return
-JSON matching a schema. The offline tests cover the fallback path only (structured missing → parse the
-text → `parsed: false` on failure). **No real-host record exists for it**: an earlier journal entry
-(NEXT-STEPS.md:1310–1312) says that step was still outstanding, and no section of `TESTING.md` claims a
-real-host `outputSchema` run. **Treat the parse/normalise tests as the certain evidence.** Related,
-verified limitation: the model-facing `subagent` tool does **not** accept `outputSchema` at all, which
-is one concrete reason `workflow_review` exists rather than a prompt asking reviewers nicely for JSON.
+### Structured-output contracts — dual-path status (2026-12-26)
+The host contract differs between the two supported DSH lines, and 0.5.1 selects its path per
+review from `subagents.getProvider(provider)?.capabilities?.outputSchema` — there is no DSH
+version-string check.
+
+- **Current alpha (DSH 0.4.0-alpha.2)** removed `outputSchema` from the start request and
+  `structured` from the result; the terminal is `{ output, stopReason, diagnostic? }` and the
+  `spawn` provider advertises only `{ agentOptions, agentPreset, depthLimit }`. The plugin omits
+  `outputSchema`, appends a JSON-only final-response contract generated from
+  `REVIEW_OUTPUT_SCHEMA` to the prompt, and parses the final text (raw JSON, or one whole-reply
+  JSON fence; prose mixed with JSON fails closed). **What is proven:** the failure was
+  live-probed on alpha.2 under 0.5.0 with a read-only `workflow_review` call — PASS only because
+  the reviewer read the schema from source and emitted raw JSON — and the new implementation is
+  covered by unit tests and the smoke test. **What is not proven:** no real-host review has run
+  the new dual-path build yet; deployment and a live alpha.2 review remain outstanding.
+- **Stable line (DSH 0.3.0-rc.5)** still advertises `capabilities.outputSchema: true`, accepts
+  `outputSchema` and returns `result.structured`. The original native path is retained, chosen
+  only when the provider advertises the capability, and pinned by stable-shaped unit tests
+  against the published provider contract. It was not installed or live-tested for this release.
+
+Related, verified limitation: the model-facing `subagent` tool does **not** accept `outputSchema`
+at all, which is one concrete reason `workflow_review` exists rather than a prompt asking reviewers
+nicely for JSON.
 
 ### Other unverified items
 - `human_check: 'yes'` (a string) would be rejected as unasserted, which is the fail-closed direction,

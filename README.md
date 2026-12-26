@@ -58,6 +58,27 @@ The plugin's `cordis.patch.yml` is appended by the loader automatically; nothing
 
 `file:` dependencies are **copies, not symlinks** — after editing plugin code you must re-copy and restart. See [docs/USAGE.md](docs/USAGE.md#developing-the-plugin-itself).
 
+### Host compatibility — the reviewer output contract
+
+The two supported DSH lines use different reviewer output contracts. The plugin selects
+one per review from the selected provider's advertised capability; it does **not** check
+a DSH version string.
+
+- **Stable line (DSH 0.3.0-rc.5 — the npm `latest`/`next` version at audit time):** the
+  `spawn` provider advertises `capabilities.outputSchema: true`; the request carries
+  `outputSchema` and the terminal result returns `result.structured`. That old path is
+  retained unchanged.
+- **Current alpha line (DSH 0.4.0-alpha.2):** `outputSchema` and `structured` were
+  removed. The request omits `outputSchema`, the reviewer prompt embeds a JSON-only
+  final-response contract generated from `REVIEW_OUTPUT_SCHEMA`, and the verdict is
+  parsed from the final text blocks (raw JSON, or one whole-reply JSON fence).
+
+The alpha.2 failure was reproduced with a live read-only `workflow_review` probe under
+0.5.0, and the new implementation is unit- and smoke-tested. The stable RC.5 path is
+retained based on its published provider contract and covered by stable-shaped unit
+tests; it was not installed or live-tested for this release. `package.json` declares
+`engines.dsh` covering both lines.
+
 ### What you should see after installing
 
 The plugin mounts **three** Loader rows, each independently switchable:

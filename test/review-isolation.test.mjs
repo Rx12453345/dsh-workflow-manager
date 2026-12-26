@@ -143,7 +143,6 @@ function reviewerThat(effect) {
           result: Promise.resolve({
             stopReason: 'completed',
             output: [{ type: 'text', text: JSON.stringify(payload) }],
-            structured: payload,
           }),
           async dispose() {
             calls.disposed += 1

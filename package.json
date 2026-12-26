@@ -1,6 +1,6 @@
 {
   "name": "src-12453345_-dsh-workflow",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "DeepSeek Harness workflow plugin: tiered, fully switchable agent-workflow harness — context isolation, independent review, approval strength, constraint retirement.",
   "type": "module",
   "main": "lib/index.js",
@@ -51,12 +51,13 @@
   "author": "12453345_",
   "license": "MIT",
   "engines": {
-    "node": "^22.19 || >=24"
+    "node": "^22.19 || >=24",
+    "dsh": "^0.3.0-rc.5 || ^0.4.0-alpha.2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.4",
     "@deepseek-ai/schemastery": "^3.18.4",
-    "react": "^18.2.0"
+    "react": "^18.2.0 || ^19.3.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {

@@ -83,19 +83,23 @@ function reviewRig(options, exec, score = 9) {
       start: async () => ({
         result: Promise.resolve({
           stopReason: 'completed',
-          structured: {
-            perDimension: [
-              'correctness',
-              'build',
-              'tests',
-              'regressions',
-              'archFit',
-              'legibility',
-              'scope',
-            ].map(dimension => ({ dimension, score, rationale: '' })),
-            issues: [],
-          },
-          output: [],
+          output: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                perDimension: [
+                  'correctness',
+                  'build',
+                  'tests',
+                  'regressions',
+                  'archFit',
+                  'legibility',
+                  'scope',
+                ].map(dimension => ({ dimension, score, rationale: '' })),
+                issues: [],
+              }),
+            },
+          ],
         }),
         dispose: async () => {},
       }),

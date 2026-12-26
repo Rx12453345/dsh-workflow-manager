@@ -3,7 +3,7 @@
 All notable changes to this project are documented here.
 Entries are grouped by the date the work landed; the version line is the one recorded in `package.json`.
 
-Version recorded in `package.json`: **0.5.0**.
+Version recorded in `package.json`: **0.5.1**.
 
 `0.3.0` is the **recovered checkout**: the tree rebuilt from the session logs (see
 [`docs/RECOVERY.md`](docs/RECOVERY.md)) plus the P3 changes. It was **deployed as 0.3.0 on
@@ -19,6 +19,51 @@ Deployment is not uniform: a `file:` dependency is a **copy, not a symlink**, so
 live until it has been synced and DSH restarted.
 
 ---
+
+## [0.5.1] — 2026-12-26
+
+### Fixed — the reviewer output contract adapts to both supported host lines
+
+- **DSH 0.4.0-alpha.2 removed `outputSchema` and `result.structured`.** The installed
+  `@deepseek-ai/dsh-subagent` and `dsh-subagent-spawn-in-process` no longer expose the
+  structured request/result fields; the `spawn` provider advertises only `agentOptions`,
+  `agentPreset` and `depthLimit`, and a child's terminal result is now
+  `{ output, stopReason, diagnostic? }` with final text blocks. Plugin 0.5.0 still sent
+  `outputSchema` and expected `structured`. A live read-only `workflow_review` probe on
+  alpha.2 under 0.5.0 returned PASS only because the reviewer read
+  `REVIEW_OUTPUT_SCHEMA` from source and manually emitted raw JSON; ordinary reviewer
+  prose would have failed the parser.
+- **Stable-tag DSH 0.3.0-rc.5 still supports the old contract, so it is retained.** The
+  npm `latest`/`next` channel resolved to 0.3.0-rc.5 (still a prerelease) during this
+  audit, and the published `@deepseek-ai/dsh-subagent` /
+  `dsh-subagent-spawn-in-process` at that version still advertise
+  `capabilities.outputSchema: true`, accept `outputSchema`, and return
+  `result.structured`. Deleting the old path would have regressed that stable line.
+- **Capability detection selects the path per review.** `runReview` asks
+  `subagents.getProvider(provider)?.capabilities?.outputSchema === true` — no DSH version
+  string is checked, and a missing service/provider/flag or a throwing `getProvider`
+  falls back to the newer text-only protocol. When the capability is true, the request
+  carries `outputSchema: REVIEW_OUTPUT_SCHEMA`, the prompt is unchanged, and
+  `result.structured` is read as before. When it is false or absent, `outputSchema` is
+  omitted from the request, `buildReviewPrompt` appends a final-response section
+  generated from the same `REVIEW_OUTPUT_SCHEMA` (one raw JSON object, no prose, no
+  Markdown fence, no submission tool call; a prose "pass" is explicitly not a pass), and
+  `normaliseReview` parses the final text blocks. The text parser accepts raw JSON or one
+  whole-reply JSON code fence and fails closed on prose mixed with JSON, multiple fences,
+  and non-object JSON. The legacy `result.structured` value is still checked first.
+- **Both host shapes are pinned by tests.** The main review fakes and the smoke fakes are
+  current-alpha-shaped: no `outputSchema` capability, text-only terminal results, no
+  fabricated `structured`. Explicit stable-shaped tests advertise
+  `capabilities.outputSchema: true` and return `structured`, asserting that the old
+  request and gate behavior survive through both `start` and `startActivation`. New
+  tests cover the generated prompt contract, raw/fenced/unparseable text, the capability
+  helper, and the explicit-false capability.
+- **Release manifest hygiene.** `version` is 0.5.1; `engines.dsh` is
+  `"^0.3.0-rc.5 || ^0.4.0-alpha.2"`, validated with semver to include both verified lines
+  (`0.3.0-rc.5` and `0.4.0-alpha.2`) and exclude older lines; the optional `react` peer is
+  `"^18.2.0 || ^19.3.1"` so the current React 19 client runtime and the old React 18
+  runtime are both covered. This entry records the release; it was not deployed by this
+  change.
 
 ## [0.5.0] — 2026-11-19
 

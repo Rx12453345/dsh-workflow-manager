@@ -26,6 +26,7 @@ import {
   DEFAULT_DIMENSIONS,
   DEFAULT_MUST_PASS,
   REVIEW_OUTPUT_SCHEMA,
+  providerSupportsStructuredOutput,
   buildVerificationAudit,
   renderVerificationAudit,
   renderVerificationGuidance,
@@ -65,12 +66,33 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
  *
  * Records what the caller sent so the tests can assert the request shape — chiefly
  * that disposal ALWAYS happens, because a leaked child is a real cost.
+ *
+ * The DEFAULT is the CURRENT-alpha host shape (0.4.0-alpha.2): no `getProvider`, so no
+ * advertised outputSchema capability, and a terminal carrying ONLY
+ * `{ stopReason, diagnostic?, output: [{ type: 'text', text: JSON }] }` — no fabricated
+ * `structured` field. `nativeStructuredOutput: true` produces the STABLE (0.3.0-rc.5)
+ * shape: `getProvider` advertises `capabilities.outputSchema: true` and the terminal
+ * carries `structured` instead of verdict text.
  */
-function fakeSubagents({ structured, stopReason = 'completed', diagnostic, startThrows } = {}) {
+function fakeSubagents({
+  verdict,
+  stopReason = 'completed',
+  diagnostic,
+  startThrows,
+  nativeStructuredOutput = false,
+} = {}) {
   const calls = { start: 0, dispose: 0, lastRequest: null, lastProvider: null }
   return {
     calls,
     service: {
+      ...(nativeStructuredOutput
+        ? {
+            getProvider: name => ({
+              id: name,
+              capabilities: { outputSchema: true },
+            }),
+          }
+        : {}),
       async start(provider, request) {
         calls.start += 1
         calls.lastProvider = provider
@@ -78,12 +100,22 @@ function fakeSubagents({ structured, stopReason = 'completed', diagnostic, start
         if (startThrows) throw startThrows
         return {
           id: 'child-1',
-          result: Promise.resolve({
-            stopReason,
-            diagnostic,
-            output: [{ type: 'text', text: structured === undefined ? '' : JSON.stringify(structured) }],
-            ...(structured === undefined ? {} : { structured }),
-          }),
+          result: Promise.resolve(
+            nativeStructuredOutput
+              ? {
+                  stopReason,
+                  ...(diagnostic === undefined ? {} : { diagnostic }),
+                  output: [],
+                  ...(verdict === undefined ? {} : { structured: verdict }),
+                }
+              : {
+                  stopReason,
+                  ...(diagnostic === undefined ? {} : { diagnostic }),
+                  output: [
+                    { type: 'text', text: verdict === undefined ? '' : JSON.stringify(verdict) },
+                  ],
+                },
+          ),
           async dispose() {
             calls.dispose += 1
           },
@@ -101,11 +133,24 @@ function fakeSubagents({ structured, stopReason = 'completed', diagnostic, start
  * child ran twice by accident". Each receipt disposes independently, so a leaked or skipped
  * attempt is visible in `calls`.
  */
-function sequencedSubagents({ stopReasons = ['completed'], structured, diagnostic } = {}) {
+function sequencedSubagents({
+  stopReasons = ['completed'],
+  verdict,
+  diagnostic,
+  nativeStructuredOutput = false,
+} = {}) {
   const calls = { start: 0, dispose: 0, requests: [] }
   return {
     calls,
     service: {
+      ...(nativeStructuredOutput
+        ? {
+            getProvider: name => ({
+              id: name,
+              capabilities: { outputSchema: true },
+            }),
+          }
+        : {}),
       async start(provider, request) {
         calls.start += 1
         calls.requests.push(request)
@@ -113,14 +158,26 @@ function sequencedSubagents({ stopReasons = ['completed'], structured, diagnosti
           stopReasons[Math.min(calls.start - 1, stopReasons.length - 1)] ?? 'completed'
         return {
           id: `child-${calls.start}`,
-          result: Promise.resolve({
-            stopReason,
-            diagnostic: stopReason === 'completed' ? undefined : diagnostic,
-            output: [
-              { type: 'text', text: structured === undefined ? '' : JSON.stringify(structured) },
-            ],
-            ...(structured === undefined ? {} : { structured }),
-          }),
+          result: Promise.resolve(
+            nativeStructuredOutput
+              ? {
+                  stopReason,
+                  ...(stopReason === 'completed' || diagnostic === undefined
+                    ? {}
+                    : { diagnostic }),
+                  output: [],
+                  ...(verdict === undefined ? {} : { structured: verdict }),
+                }
+              : {
+                  stopReason,
+                  ...(stopReason === 'completed' || diagnostic === undefined
+                    ? {}
+                    : { diagnostic }),
+                  output: [
+                    { type: 'text', text: verdict === undefined ? '' : JSON.stringify(verdict) },
+                  ],
+                },
+          ),
           async dispose() {
             calls.dispose += 1
           },
@@ -448,7 +505,7 @@ test('a reviewer that scores ONLY undeclared dimensions cannot pass', () => {
 // normalisation
 // ---------------------------------------------------------------------------
 
-test('normaliseReview accepts the structured value the schema asks for', () => {
+test('normaliseReview accepts the legacy structured value the stable host returns', () => {
   const normalised = normaliseReview({
     structured: { perDimension: allAt(8), issues: [], verified: ['ran npm test'] },
   })
@@ -457,12 +514,63 @@ test('normaliseReview accepts the structured value the schema asks for', () => {
   assert.deepEqual(normalised.verified, ['ran npm test'])
 })
 
-test('normaliseReview falls back to parsing the final text', () => {
+test('normaliseReview keeps the legacy structured value ahead of the final text', () => {
   const normalised = normaliseReview({
+    structured: { perDimension: allAt(8), issues: [] },
+    output: [{ type: 'text', text: 'PASS' }],
+  })
+  assert.equal(normalised.parsed, true)
+  assert.equal(normalised.perDimension[0].score, 8)
+})
+
+test('normaliseReview parses raw JSON from the current host final text blocks', () => {
+  const normalised = normaliseReview({
+    stopReason: 'completed',
     output: [{ type: 'text', text: JSON.stringify({ perDimension: allAt(9), issues: [] }) }],
   })
   assert.equal(normalised.parsed, true)
   assert.equal(normalised.perDimension[0].score, 9)
+  assert.equal(normalised.raw, '')
+})
+
+test('normaliseReview accepts one whole-reply JSON code fence, tagged or untagged', () => {
+  const body = JSON.stringify({ perDimension: allAt(9), issues: [] })
+  for (const text of [
+    `\`\`\`json\n${body}\n\`\`\``,
+    `\`\`\`\n${body}\n\`\`\``,
+    `\`\`\` json\n${body}\n\`\`\``,
+    `\`\`\`json\n${body}\`\`\``,
+    `\`\`\` json\n${body}\`\`\``,
+    `\n\`\`\`JSON\r\n${body}\r\n\`\`\`\n`,
+  ]) {
+    const normalised = normaliseReview({ output: [{ type: 'text', text }] })
+    assert.equal(normalised.parsed, true, `fence rejected: ${JSON.stringify(text)}`)
+    assert.equal(normalised.perDimension[0].score, 9)
+  }
+})
+
+test('normaliseReview fails closed on prose mixed with JSON, prose PASS, and non-object JSON', () => {
+  const body = JSON.stringify({ perDimension: allAt(10), issues: [] })
+  const rejected = [
+    `Here is my verdict: ${body}`,
+    `${body}\nThat is all.`,
+    `PASS\n\`\`\`json\n${body}\n\`\`\``,
+    `\`\`\`json\n${body}\n\`\`\`\nThe work passes.`,
+    `\`\`\`json\n${body}\n\`\`\`\n\`\`\`json\n${body}\n\`\`\``,
+    'PASS',
+    'The work passes.',
+    `[${body}]`,
+    'null',
+    '"pass"',
+    `\`\`\`js\n${body}\n\`\`\``,
+    '```json\nnot json\n```',
+  ]
+  for (const text of rejected) {
+    const normalised = normaliseReview({ output: [{ type: 'text', text }] })
+    assert.equal(normalised.parsed, false, `accepted text: ${JSON.stringify(text)}`)
+    assert.deepEqual(normalised.perDimension, [])
+    assert.equal(typeof normalised.raw, 'string')
+  }
 })
 
 test('normaliseReview marks an unparseable reply as unparsed and keeps the raw text', () => {
@@ -500,6 +608,43 @@ test('the prompt marks veto dimensions and states the round budget', () => {
 test('the prompt survives an empty claim without throwing', () => {
   const prompt = buildReviewPrompt({})
   assert.match(prompt, /no description supplied/)
+})
+
+test('the current-alpha prompt embeds a JSON-only final-response contract generated from the schema', () => {
+  const prompt = buildReviewPrompt({ feature: 'x', nativeStructuredOutput: false })
+  assert.match(prompt, /## Required final response/)
+  assert.match(prompt, /FINAL ASSISTANT MESSAGE must be ONE raw JSON object and nothing else/)
+  assert.match(prompt, /do not wrap it in a Markdown code fence/)
+  assert.match(prompt, /do not call a\s+submission or structured-output tool/)
+  assert.match(
+    prompt,
+    /A final message that is prose, mixes prose with the JSON, or cannot be parsed as JSON is a\s+FAILED review/,
+  )
+  assert.match(prompt, /A prose message that says "pass" is NOT a pass/)
+  // The schema is embedded verbatim from the one exported definition, so it cannot drift.
+  assert.ok(prompt.includes(JSON.stringify(REVIEW_OUTPUT_SCHEMA, null, 2)))
+  assert.match(
+    prompt,
+    /Top-level fields: required — `perDimension`, `issues`; optional — `verified`, `observations`, `recommendation`\./,
+  )
+  assert.match(
+    prompt,
+    /Each `perDimension` entry: required — `dimension`, `score`, `rationale`; optional — none\./,
+  )
+  assert.match(
+    prompt,
+    /Each `issues` entry: required — `where`, `what`, `fix`, `severity`, `reachable`, `reach`; optional — `dimension`\./,
+  )
+})
+
+test('the stable prompt does not ask for raw-JSON final text', () => {
+  // On a provider advertising native outputSchema the model must call the host
+  // structured_output tool; a raw-JSON instruction could make the host reject the run.
+  const stable = buildReviewPrompt({ feature: 'x' })
+  assert.doesNotMatch(stable, /## Required final response/)
+  assert.doesNotMatch(stable, /ONE raw JSON object/)
+  assert.doesNotMatch(stable, /submission or structured-output tool/)
+  assert.equal(stable, buildReviewPrompt({ feature: 'x', nativeStructuredOutput: true }))
 })
 
 test('step 4 points at a file list only when a list was rendered', () => {
@@ -603,7 +748,7 @@ const baseRun = {
 
 test('runReview passes a well-scored review and disposes the run', async () => {
   const { calls, service } = fakeSubagents({
-    structured: { perDimension: allAt(9), issues: [], verified: ['ran the tests'] },
+    verdict: { perDimension: allAt(9), issues: [], verified: ['ran the tests'] },
   })
   const outcome = await runReview({ ...baseRun, subagents: service })
 
@@ -615,13 +760,110 @@ test('runReview passes a well-scored review and disposes the run', async () => {
   assert.equal(calls.lastProvider, 'spawn')
 })
 
-test('runReview sends the parent, a text prompt, and an output schema', async () => {
-  const { calls, service } = fakeSubagents({ structured: { perDimension: allAt(8), issues: [] } })
+test('providerSupportsStructuredOutput trusts only an explicit true advertisement', () => {
+  const advertises = capabilities => ({ getProvider: () => ({ capabilities }) })
+  assert.equal(providerSupportsStructuredOutput(advertises({ outputSchema: true }), 'spawn'), true)
+  for (const service of [
+    undefined,
+    null,
+    {},
+    { getProvider: () => undefined },
+    { getProvider: () => ({}) },
+    advertises({}),
+    advertises({ outputSchema: false }),
+    advertises({ outputSchema: 'true' }),
+    { getProvider: () => { throw new Error('probe failed') } },
+    { getProvider: 42 },
+  ]) {
+    assert.equal(
+      providerSupportsStructuredOutput(service, 'spawn'),
+      false,
+      `service must select the text-only protocol: ${String(service?.getProvider)}`,
+    )
+  }
+})
+
+test('the capability check asks for the selected provider by name', () => {
+  const seen = []
+  const supports = providerSupportsStructuredOutput(
+    {
+      getProvider(name) {
+        seen.push(name)
+        return { capabilities: { outputSchema: true } }
+      },
+    },
+    'custom-provider',
+  )
+  assert.equal(supports, true)
+  assert.deepEqual(seen, ['custom-provider'])
+})
+
+test('runReview omits outputSchema without the capability and embeds the JSON contract', async () => {
+  const { calls, service } = fakeSubagents({ verdict: { perDimension: allAt(8), issues: [] } })
   await runReview({ ...baseRun, subagents: service })
 
+  assert.equal(calls.dispose, 1)
   assert.deepEqual(calls.lastRequest.parent, { id: 'parent-1' })
   assert.equal(calls.lastRequest.prompt[0].type, 'text')
+  assert.equal(
+    'outputSchema' in calls.lastRequest,
+    false,
+    'the current-alpha request must not carry the removed outputSchema field',
+  )
+  const prompt = calls.lastRequest.prompt[0].text
+  assert.match(prompt, /## Required final response/)
+  assert.match(prompt, /ONE raw JSON object and nothing else/)
+  assert.match(
+    prompt,
+    /Each `issues` entry: required — `where`, `what`, `fix`, `severity`, `reachable`, `reach`/,
+  )
+})
+
+test('runReview keeps the stable native path when the provider advertises outputSchema', async () => {
+  const { calls, service } = fakeSubagents({
+    verdict: { perDimension: allAt(9), issues: [], verified: ['ran the tests'] },
+    nativeStructuredOutput: true,
+  })
+  const outcome = await runReview({ ...baseRun, subagents: service })
+
+  assert.equal(outcome.ok, true)
+  assert.equal(outcome.status, 'reviewed')
+  assert.equal(outcome.passed, true)
+  assert.equal(outcome.verdict.overall, 9)
   assert.equal(calls.lastRequest.outputSchema, REVIEW_OUTPUT_SCHEMA)
+  assert.equal(calls.lastRequest.prompt[0].type, 'text')
+  assert.doesNotMatch(calls.lastRequest.prompt[0].text, /## Required final response/)
+  assert.doesNotMatch(calls.lastRequest.prompt[0].text, /ONE raw JSON object/)
+  assert.equal(calls.dispose, 1)
+})
+
+test('a stable structured verdict still goes through the same veto gate', async () => {
+  const perDimension = DEFAULT_DIMENSIONS.map(dimension => ({
+    dimension,
+    score: dimension === 'correctness' ? 2 : 10,
+    rationale: '',
+  }))
+  const { calls, service } = fakeSubagents({
+    verdict: { perDimension, issues: [] },
+    nativeStructuredOutput: true,
+  })
+  const outcome = await runReview({ ...baseRun, subagents: service })
+
+  assert.equal(calls.lastRequest.outputSchema, REVIEW_OUTPUT_SCHEMA)
+  assert.equal(outcome.passed, false)
+  assert.deepEqual(outcome.verdict.failedVeto, ['correctness'])
+})
+
+test('the same plugin selects the new path when the capability is explicitly false', async () => {
+  const { calls, service } = fakeSubagents({ verdict: { perDimension: allAt(9), issues: [] } })
+  service.getProvider = name => ({ id: name, capabilities: { outputSchema: false } })
+  const outcome = await runReview({ ...baseRun, subagents: service })
+
+  assert.equal(outcome.status, 'reviewed')
+  assert.equal(outcome.passed, true)
+  assert.equal('outputSchema' in calls.lastRequest, false)
+  assert.match(calls.lastRequest.prompt[0].text, /## Required final response/)
+  assert.equal(calls.dispose, 1)
 })
 
 test('runReview refuses to approve anything when the service is missing', async () => {
@@ -633,7 +875,7 @@ test('runReview refuses to approve anything when the service is missing', async 
 })
 
 test('runReview refuses without a calling agent', async () => {
-  const { service } = fakeSubagents({ structured: { perDimension: allAt(8), issues: [] } })
+  const { service } = fakeSubagents({ verdict: { perDimension: allAt(8), issues: [] } })
   const outcome = await runReview({ ...baseRun, parent: undefined, subagents: service })
   assert.equal(outcome.passed, false)
   assert.match(outcome.reason, /no calling agent/)
@@ -669,7 +911,7 @@ test('a child that did not complete is never scored as a pass', async () => {
 test('an aborted reviewer is retried once, and the completed retry is scored', async () => {
   const { calls, service } = sequencedSubagents({
     stopReasons: ['aborted', 'completed'],
-    structured: { perDimension: allAt(9), issues: [] },
+    verdict: { perDimension: allAt(9), issues: [] },
   })
   const outcome = await runReview({ ...baseRun, subagents: service, retryDelayMs: 0 })
 
@@ -713,7 +955,7 @@ test('a retry that also fails stays incomplete and never becomes a verdict', asy
 test('a completed reviewer is never retried', async () => {
   const { calls, service } = sequencedSubagents({
     stopReasons: ['completed', 'completed'],
-    structured: { perDimension: allAt(9), issues: [] },
+    verdict: { perDimension: allAt(9), issues: [] },
   })
   const outcome = await runReview({ ...baseRun, subagents: service })
 
@@ -764,7 +1006,7 @@ test('a cancellation before the retry starts no second child and does not count 
   const controller = new AbortController()
   const { calls, service } = sequencedSubagents({
     stopReasons: ['aborted', 'completed'],
-    structured: { perDimension: allAt(9), issues: [] },
+    verdict: { perDimension: allAt(9), issues: [] },
   })
   const start = service.start
   service.start = async (...args) => {
@@ -790,7 +1032,7 @@ test('a cancellation during the retry backoff still starts no second child', asy
   const controller = new AbortController()
   const { calls, service } = sequencedSubagents({
     stopReasons: ['aborted', 'completed'],
-    structured: { perDimension: allAt(9), issues: [] },
+    verdict: { perDimension: allAt(9), issues: [] },
   })
   setTimeout(() => controller.abort(), 15)
 
@@ -853,7 +1095,7 @@ test('an unparseable reviewer reply fails the gate with the raw text preserved',
 })
 
 test('runReview reports exhaustion instead of reviewing past the round budget', async () => {
-  const { calls, service } = fakeSubagents({ structured: { perDimension: allAt(9), issues: [] } })
+  const { calls, service } = fakeSubagents({ verdict: { perDimension: allAt(9), issues: [] } })
   const outcome = await runReview({ ...baseRun, subagents: service, round: 4, config: { bar: 8, maxRounds: 3 } })
 
   assert.equal(outcome.status, 'exhausted')
@@ -866,7 +1108,7 @@ test('a veto failure is reported with the offending dimension', async () => {
     score: dimension === 'regressions' ? 2 : 10,
     rationale: '',
   }))
-  const { service } = fakeSubagents({ structured: { perDimension, issues: [] } })
+  const { service } = fakeSubagents({ verdict: { perDimension, issues: [] } })
   const outcome = await runReview({ ...baseRun, subagents: service })
 
   assert.equal(outcome.passed, false)
@@ -876,14 +1118,14 @@ test('a veto failure is reported with the offending dimension', async () => {
 test('renderReview explains every outcome in text', async () => {
   const passing = await runReview({
     ...baseRun,
-    subagents: fakeSubagents({ structured: { perDimension: allAt(9), issues: [] } }).service,
+    subagents: fakeSubagents({ verdict: { perDimension: allAt(9), issues: [] } }).service,
   })
   assert.match(renderReview(passing), /^PASS — independent review round 1\/3/m)
 
   const failing = await runReview({
     ...baseRun,
     subagents: fakeSubagents({
-      structured: {
+      verdict: {
         perDimension: allAt(9),
         issues: [
           {
@@ -909,7 +1151,7 @@ test('renderReview explains every outcome in text', async () => {
 
   const exhausted = await runReview({
     ...baseRun,
-    subagents: fakeSubagents({ structured: {} }).service,
+    subagents: fakeSubagents({ verdict: {} }).service,
     round: 9,
     config: { bar: 8, maxRounds: 3 },
   })
@@ -948,7 +1190,7 @@ test('renderReview never throws for any outcome the tools can produce', () => {
 test('renderReview still explains a real graded review', async () => {
   const outcome = await runReview({
     ...baseRun,
-    subagents: fakeSubagents({ structured: { perDimension: allAt(9), issues: [] } }).service,
+    subagents: fakeSubagents({ verdict: { perDimension: allAt(9), issues: [] } }).service,
   })
   const text = renderReview(outcome)
   assert.match(text, /^PASS/)
@@ -999,7 +1241,7 @@ test('a non-array dimensions value is REFUSED rather than silently replaced', as
   // value is the same class of defect as the round-4 blocker: a configuration error was
   // being normalised into a different gate than the user stated. Refusing is honest and
   // fail-closed. `undefined`/`null` still mean "unset" and do take the defaults.
-  const { service, calls } = fakeSubagents({ structured: { perDimension: allAt(9), issues: [] } })
+  const { service, calls } = fakeSubagents({ verdict: { perDimension: allAt(9), issues: [] } })
   const outcome = await runReview({ ...baseRun, subagents: service, config: { bar: 8, dimensions: 'nope' } })
   assert.equal(outcome.status, 'misconfigured')
   assert.equal(outcome.passed, false)
@@ -1008,7 +1250,7 @@ test('a non-array dimensions value is REFUSED rather than silently replaced', as
 })
 
 test('an empty dimension list is refused before any child is started', async () => {
-  const { service, calls } = fakeSubagents({ structured: { perDimension: allAt(9), issues: [] } })
+  const { service, calls } = fakeSubagents({ verdict: { perDimension: allAt(9), issues: [] } })
   const outcome = await runReview({ ...baseRun, subagents: service, config: { bar: 8, dimensions: [] } })
   assert.equal(outcome.status, 'misconfigured')
   assert.equal(calls.start, 0, 'no tokens may be spent on a payload that can never be graded')
@@ -1027,7 +1269,7 @@ test('an empty dimension list is refused before any child is started', async () 
 for (const badBar of ['abc', -5, 99, {}]) {
   test(`an unusable evaluator.bar (${JSON.stringify(badBar)}) is refused, not treated as passing`, async () => {
     const { service, calls } = fakeSubagents({
-      structured: { perDimension: allAt(2), issues: [] },
+      verdict: { perDimension: allAt(2), issues: [] },
     })
     const outcome = await runReview({ ...baseRun, subagents: service, config: { bar: badBar } })
 
@@ -1061,7 +1303,7 @@ for (const [label, values] of [
 ]) {
   test(`evaluator.bar refuses ${label} instead of coercing it`, async () => {
     for (const bar of values) {
-      const { service, calls } = fakeSubagents({ structured: { perDimension: allAt(2), issues: [] } })
+      const { service, calls } = fakeSubagents({ verdict: { perDimension: allAt(2), issues: [] } })
       const outcome = await runReview({ ...baseRun, subagents: service, config: { bar } })
 
       assert.equal(
@@ -1077,7 +1319,7 @@ for (const [label, values] of [
 
 test('a legitimate numeric bar still works, including fractional and zero', async () => {
   for (const bar of [0, 8, 8.5, 10]) {
-    const { service } = fakeSubagents({ structured: { perDimension: allAt(10), issues: [] } })
+    const { service } = fakeSubagents({ verdict: { perDimension: allAt(10), issues: [] } })
     const outcome = await runReview({ ...baseRun, subagents: service, config: { bar } })
     assert.equal(outcome.status, 'reviewed', `bar ${bar} must be usable`)
     assert.equal(outcome.verdict.bar, bar)
@@ -1100,7 +1342,7 @@ test('an explicit null bar falls back to the default rather than failing', async
   // so it resolves to the default gate of 8. This is fail-CLOSED, not fail-open: the
   // unusable values are the ones that cannot be coerced to a usable threshold.
   const { service, calls } = fakeSubagents({
-    structured: { perDimension: allAt(9), issues: [] },
+    verdict: { perDimension: allAt(9), issues: [] },
   })
   const outcome = await runReview({ ...baseRun, subagents: service, config: { bar: null } })
   assert.equal(outcome.status, 'reviewed')
@@ -1110,7 +1352,7 @@ test('an explicit null bar falls back to the default rather than failing', async
 
 test('a bar of 0 is usable and admits a zero-scored review', async () => {
   // The lowest legitimate bar is 0, so it must NOT be refused by the range check.
-  const { service } = fakeSubagents({ structured: { perDimension: allAt(0), issues: [] } })
+  const { service } = fakeSubagents({ verdict: { perDimension: allAt(0), issues: [] } })
   const outcome = await runReview({ ...baseRun, subagents: service, config: { bar: 0 } })
   assert.equal(outcome.status, 'reviewed')
   assert.equal(outcome.passed, true)
@@ -1118,7 +1360,7 @@ test('a bar of 0 is usable and admits a zero-scored review', async () => {
 
 for (const badRounds of ['abc', 0, -1]) {
   test(`an unusable evaluator.maxRounds (${JSON.stringify(badRounds)}) is refused`, async () => {
-    const { service, calls } = fakeSubagents({ structured: { perDimension: allAt(9), issues: [] } })
+    const { service, calls } = fakeSubagents({ verdict: { perDimension: allAt(9), issues: [] } })
     const outcome = await runReview({
       ...baseRun,
       subagents: service,
@@ -1306,7 +1548,7 @@ test('a start() that resolves without a run handle is refused, not crashed on', 
 // error, not a preference.
 test('a mixed mustPass list is refused rather than silently narrowed', async () => {
   const { service, calls } = fakeSubagents({
-    structured: { perDimension: allAt(2), issues: [] },
+    verdict: { perDimension: allAt(2), issues: [] },
   })
   const outcome = await runReview({
     ...baseRun,
@@ -1321,7 +1563,7 @@ test('a mixed mustPass list is refused rather than silently narrowed', async () 
 })
 
 test('a mixed dimensions list is refused too, so the scored set cannot be narrowed', async () => {
-  const { service, calls } = fakeSubagents({ structured: { perDimension: allAt(9), issues: [] } })
+  const { service, calls } = fakeSubagents({ verdict: { perDimension: allAt(9), issues: [] } })
   const outcome = await runReview({
     ...baseRun,
     subagents: service,
@@ -1333,7 +1575,7 @@ test('a mixed dimensions list is refused too, so the scored set cannot be narrow
 
 test('a mustPass naming a dimension that is never scored is refused with a clear reason', async () => {
   // Otherwise every review would fail with no way to tell why.
-  const { service, calls } = fakeSubagents({ structured: { perDimension: allAt(9), issues: [] } })
+  const { service, calls } = fakeSubagents({ verdict: { perDimension: allAt(9), issues: [] } })
   const outcome = await runReview({
     ...baseRun,
     subagents: service,
@@ -1346,7 +1588,7 @@ test('a mustPass naming a dimension that is never scored is refused with a clear
 
 test('an unset mustPass still defaults, and a well-formed list is honoured', async () => {
   const { service } = fakeSubagents({
-    structured: {
+    verdict: {
       perDimension: DEFAULT_DIMENSIONS.map(d => ({
         dimension: d,
         score: d === 'scope' ? 2 : 10,
@@ -1376,7 +1618,7 @@ test('an unset mustPass still defaults, and a well-formed list is honoured', asy
 // and `z.array(z.string())` in the exported Config schema permits it.
 test('an empty mustPass grades on the average instead of failing every review', async () => {
   const { service, calls } = fakeSubagents({
-    structured: {
+    verdict: {
       perDimension: DEFAULT_DIMENSIONS.map(d => ({
         dimension: d,
         // correctness scores 2, but with no veto set only the average decides.
@@ -1407,7 +1649,7 @@ test('an empty mustPass grades on the average instead of failing every review', 
 test('an empty dimensions list still fails, because nothing could be scored', async () => {
   // The other half of the same rule. Asserting only the honoured case would leave the
   // distinction between the two lists unpinned.
-  const { service, calls } = fakeSubagents({ structured: { perDimension: allAt(10), issues: [] } })
+  const { service, calls } = fakeSubagents({ verdict: { perDimension: allAt(10), issues: [] } })
   const outcome = await runReview({
     ...baseRun,
     subagents: service,
@@ -2605,20 +2847,29 @@ function passingSubagents() {
   }
 }
 
-/** The terminal a passing reviewer returns; shared by the two service shapes. */
-function passingTerminal() {
+/**
+ * The terminal a passing reviewer returns; shared by the two service shapes.
+ *
+ * The default is the CURRENT-alpha shape (final text only, no `structured`). Pass
+ * `nativeStructuredOutput: true` for the STABLE shape a provider advertising
+ * `capabilities.outputSchema` produces.
+ */
+function passingTerminal({ nativeStructuredOutput = false } = {}) {
+  const verdict = {
+    perDimension: DEFAULT_DIMENSIONS.map(dimension => ({
+      dimension,
+      score: 9,
+      rationale: 'verified',
+    })),
+    issues: [],
+    verified: ['ran the suite'],
+  }
+  if (nativeStructuredOutput) {
+    return { stopReason: 'completed', structured: verdict, output: [] }
+  }
   return {
     stopReason: 'completed',
-    structured: {
-      perDimension: DEFAULT_DIMENSIONS.map(dimension => ({
-        dimension,
-        score: 9,
-        rationale: 'verified',
-      })),
-      issues: [],
-      verified: ['ran the suite'],
-    },
-    output: [],
+    output: [{ type: 'text', text: JSON.stringify(verdict) }],
   }
 }
 
@@ -2631,11 +2882,19 @@ function passingTerminal() {
  * inbox; a fake that accepted a nested `request` accepted a shape the real host crashes
  * on, which is how the nested-request defect reached a live host with a green suite.
  */
-function activationOnlySubagents() {
+function activationOnlySubagents({ nativeStructuredOutput = false } = {}) {
   const calls = { started: 0, spec: null, disposed: 0 }
   return {
     calls,
     service: {
+      ...(nativeStructuredOutput
+        ? {
+            getProvider: name => ({
+              id: name,
+              capabilities: { outputSchema: true },
+            }),
+          }
+        : {}),
       async startActivation(spec) {
         calls.started += 1
         calls.spec = spec
@@ -2646,7 +2905,7 @@ function activationOnlySubagents() {
           throw new TypeError('the initial prompt must be a content-block array')
         }
         return {
-          result: Promise.resolve(passingTerminal()),
+          result: Promise.resolve(passingTerminal({ nativeStructuredOutput })),
           async dispose() {
             calls.disposed += 1
           },
@@ -2884,8 +3143,9 @@ test('workflow_review uses startActivation when the host exposes only that API',
   // THE LIVE HOST'S SHAPE. `@deepseek-ai/dsh-subagent` currently exposes
   // `startActivation(spec)` and no `start`; the first A1 fix required `start()` and
   // therefore rejected the real service. The receipt is still `{ result, dispose }`, and
-  // the child's structured result still arrives through `result`, so only the start call
-  // has to adapt. THE SPEC IS FLAT: `prompt` and `parent` are top-level, and the fake
+  // the current alpha host returns the verdict as final text blocks in `result` (it
+  // removed `structured`), so the fake advertises no outputSchema capability and returns
+  // text only. THE SPEC IS FLAT: `prompt` and `parent` are top-level, and the fake
   // above now rejects the nested shape the real host crashed on.
   const dir = makeVerificationProject('tier: standard\n')
   try {
@@ -2907,17 +3167,62 @@ test('workflow_review uses startActivation when the host exposes only that API',
     )
     assert.equal(result.ok, true, JSON.stringify(result).slice(0, 300))
     assert.equal(result.status, 'reviewed')
+    assert.equal(result.passed, true, 'the text-only verdict must pass the gate')
     assert.equal(calls.started, 1, 'the reviewer must start through startActivation')
     assert.equal(calls.spec.provider, 'spawn')
     assert.equal(calls.spec.delivery, 'caller', 'a review is a one-shot caller-owned activation')
     assert.equal(calls.spec.parent.id, 'agent-1', 'the exact calling agent must be the parent')
     assert.equal(calls.spec.prompt[0]?.type, 'text', 'the prompt is a top-level content-block array')
-    assert.equal(calls.spec.outputSchema.type, 'object')
+    assert.equal(
+      'outputSchema' in calls.spec,
+      false,
+      'the current-alpha activation spec must not carry the removed outputSchema field',
+    )
+    const prompt = calls.spec.prompt[0]?.text ?? ''
+    assert.match(prompt, /## Required final response/)
+    assert.match(prompt, /ONE raw JSON object and nothing else/)
+    assert.match(prompt, /`perDimension`, `issues`/, 'the required top-level fields are named')
+    assert.match(
+      prompt,
+      /`where`, `what`, `fix`, `severity`, `reachable`, `reach`/,
+      'the nested issue fields are named',
+    )
     assert.equal(typeof calls.spec.signal?.throwIfAborted, 'function')
     assert.equal(calls.disposed, 1, 'the activation must be disposed after the review')
     // THE REGRESSION GUARD. The spec must stay flat: a nested `request` is exactly the
     // shape that made every live review return `unavailable` with a bare TypeError.
     assert.equal(calls.spec.request, undefined, 'the host spec is flat; a nested request is the defect this test guards')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('workflow_review keeps the stable startActivation spec when the provider advertises outputSchema', async () => {
+  const dir = makeVerificationProject('tier: standard\n')
+  try {
+    const { calls, service } = activationOnlySubagents({ nativeStructuredOutput: true })
+    const def = buildReviewToolDefinition({ config: resolveConfig({}) })
+    const result = await def.execute(
+      { feature: 'stable host API', acceptance: ['works'] },
+      verificationExec(dir, { subagents: service }),
+    )
+    assert.equal(result.ok, true, JSON.stringify(result).slice(0, 300))
+    assert.equal(result.status, 'reviewed')
+    assert.equal(result.passed, true, 'a structured verdict must still pass the gate')
+    assert.equal(calls.started, 1)
+    assert.equal(calls.spec.provider, 'spawn')
+    assert.equal(
+      calls.spec.outputSchema,
+      REVIEW_OUTPUT_SCHEMA,
+      'a native-capable provider must still receive the old outputSchema request',
+    )
+    assert.doesNotMatch(
+      calls.spec.prompt[0]?.text ?? '',
+      /## Required final response/,
+      'the stable prompt must not ask for raw-JSON final text',
+    )
+    assert.equal(calls.disposed, 1)
+    assert.equal(calls.spec.request, undefined, 'the stable spec is flat too')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -2986,7 +3291,11 @@ test('a configured provider that getProvider resolves is threaded to the review 
     )
     assert.equal(result.status, 'reviewed', JSON.stringify(result).slice(0, 300))
     assert.equal(calls.started, 1)
-    assert.deepEqual(calls.probed, ['custom-provider'])
+    // getProvider is asked twice by design: once by the tool's availability probe and
+    // again by runReview for the provider's outputSchema capability. Both name the
+    // configured provider.
+    assert.deepEqual([...new Set(calls.probed)], ['custom-provider'])
+    assert.ok(calls.probed.length >= 1)
     assert.equal(calls.provider, 'custom-provider', 'evaluator.provider must reach the start call')
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -3019,7 +3328,9 @@ test('an empty evaluator.provider falls back to spawn for BOTH the probe and the
       verificationExec(dir, { subagents: service }),
     )
     assert.equal(result.status, 'reviewed', JSON.stringify(result).slice(0, 300))
-    assert.deepEqual(calls.probed, ['spawn'], 'the probe uses the fallback name')
+    // Every probe — the tool's availability probe and runReview's capability read — uses
+    // the fallback name.
+    assert.deepEqual([...new Set(calls.probed)], ['spawn'], 'the probe uses the fallback name')
     assert.equal(calls.provider, 'spawn', 'the start uses the SAME fallback name the probe checked')
   } finally {
     rmSync(dir, { recursive: true, force: true })

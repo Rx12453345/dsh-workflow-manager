@@ -47,14 +47,36 @@ so probe by shape, not by non-nullness. **VERIFIED on the real host** — see A1
 
 ### The activation spec is FLAT — a nested `request` throws before the child exists
 `startActivation` takes the spec fields at the top level (`{ provider, label, prompt, parent,
-signal, delivery, outputSchema, maxDepth }`; `SubagentActivationSpec extends Omit<SubagentStartRequest,
-'label' | 'signal'>`). Passing the older `{ provider, request: { prompt, parent, … } }` shape leaves
+signal, delivery, maxDepth }`; `SubagentActivationSpec extends Omit<SubagentStartRequest,
+'label' | 'signal'>`). `outputSchema` is added only when the selected provider advertises
+`capabilities.outputSchema: true`; the current alpha host removed the field altogether. Passing the
+older `{ provider, request: { prompt, parent, … } }` shape leaves
 `spec.parent` **undefined**, and the host throws `TypeError` on `spec.parent.id` — so every review
 came back `unavailable` with a one-line message, on a host where the service was plainly present.
 The nested shape survived because the activation mock read only the fields the code happened to
 send; the mock now enforces the host's first two reads (`spec.parent.id`, then the prompt) so a
 regression goes red offline. **VERIFIED** by `test/review.test.mjs` and the P0 commit
 `236596d`; both covering harnesses (state 6/6, verification 27/27) were run for it.
+
+### `outputSchema`/`structured` vanished on alpha.2 while stable 0.3.0-rc.5 still has them
+DSH 0.4.0-alpha.2's `@deepseek-ai/dsh-subagent` and `dsh-subagent-spawn-in-process` removed
+`outputSchema` from the start request and `structured` from the terminal result; the result is
+`{ output, stopReason, diagnostic? }` and the `spawn` provider advertises only
+`{ agentOptions, agentPreset, depthLimit }`. The removal is **silent at the plugin boundary**:
+the old 0.5.0 request still started a child, and a live read-only `workflow_review` probe returned
+PASS only because the reviewer read `REVIEW_OUTPUT_SCHEMA` from source and emitted raw JSON —
+ordinary reviewer prose would have failed the parser. Meanwhile npm's `latest`/`next` channel was
+still 0.3.0-rc.5 (a prerelease), whose published providers still advertise
+`capabilities.outputSchema: true` and return `result.structured`. Deleting the old fields outright
+would regress that stable line. Fix: choose per call from
+`subagents.getProvider(provider)?.capabilities?.outputSchema === true`, never from a DSH version
+string. Stable (true): send `outputSchema` and read `result.structured`; current alpha
+(absent/false/error): omit `outputSchema`, embed a JSON-only final-response contract generated from
+`REVIEW_OUTPUT_SCHEMA`, and parse the final text blocks. The text parser tolerates **only** raw
+JSON or one whole-reply Markdown JSON code fence (tagged `json` or untagged); prose mixed with
+JSON, multiple fences and non-object JSON fail closed, and a prose "pass" is never a pass.
+**VERIFIED offline** by both-shaped unit and smoke tests; the new path has not yet been
+live-reviewed on alpha.2.
 
 **A start failure keeps four REAL frames.** The detail appended `error.stack.split('\n').slice(0, 4)`,
 and an Error's stack begins with its `"<Name>: <message>"` header — so one of the four slots
