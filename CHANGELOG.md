@@ -3,7 +3,7 @@
 All notable changes to this project are documented here.
 Entries are grouped by the date the work landed; the version line is the one recorded in `package.json`.
 
-Version recorded in `package.json`: **0.5.1**.
+Version recorded in `package.json`: **0.5.2**.
 
 `0.3.0` is the **recovered checkout**: the tree rebuilt from the session logs (see
 [`docs/RECOVERY.md`](docs/RECOVERY.md)) plus the P3 changes. It was **deployed as 0.3.0 on
@@ -19,6 +19,62 @@ Deployment is not uniform: a `file:` dependency is a **copy, not a symlink**, so
 live until it has been synced and DSH restarted.
 
 ---
+
+## [0.5.2] — 2026-12-26
+
+### Fixed — reviewer output is schema-validated, and the alpha text path gets one bounded corrective retry
+
+- **Schema validation before normalisation (fail closed).** `validateReviewOutput(value)` checks
+  the raw reviewer object against the schema subset actually used by `REVIEW_OUTPUT_SCHEMA`:
+  top-level plain object, required fields at top level and nested in `perDimension[]`/`issues[]`,
+  `additionalProperties: false` at every object level the schema closes, arrays and item types,
+  string/number/boolean, the `severity` enum, and finite numbers. It returns bounded
+  `{ path, message }` violations and adds no constraint the schema does not state (no invented
+  score range, no required optional field). `normaliseReview` now reports `parsed`,
+  `schemaValid`, `schemaErrors` and `parseError`; it no longer coerces a malformed raw payload
+  into usable findings. `runReview` refuses to score output that is unparseable or
+  schema-invalid: an all-10 payload with an unknown property, a missing required nested field,
+  a wrong type or a bad severity enum cannot pass. After the attempt budget is spent the
+  outcome is `status: 'invalid-output'`, `ok: false`, `passed: false`, `verdict: null`, with the
+  bounded violations and the raw reply (capped at 4000 characters) preserved, so it can never
+  mark a feature complete.
+- **Bounded corrective retry on the alpha text path.** When the selected provider does not
+  advertise native structured output, a child that completes with an unparseable or
+  schema-invalid final message is rejected and — only while the existing attempt budget
+  remains — a fresh reviewer is started with the same review request plus a concise corrective
+  section: the previous final message was rejected, the parse error or at most eight bounded
+  schema violation paths/messages, and the raw-JSON-only final-message requirement restated.
+  Rejected prose, raw payloads and unvalidated scores are never quoted back into the retry
+  prompt. The first attempt carries no correction section. A provider advertising native
+  `outputSchema` support keeps its normal behavior: a valid `result.structured` is scored
+  exactly as before, and an impossible malformed structured value is rejected without a retry.
+- **The 2-attempt ceiling is unchanged and shared.** Transient `error`/`aborted` failures and
+  rejected completed outputs spend the same budget (`DEFAULT_REVIEW_ATTEMPTS = 2`,
+  `MAX_REVIEW_ATTEMPTS = 2`, attempts clamped 1..2): there is never a third child. Every
+  started child is still disposed, the snapshot fence is checked after every attempt before
+  any retry, and contamination or cancellation never retries. `attempts`, `maxAttempts` and
+  `priorStopReason` stay accurate for both causes; `priorOutputRejected` and the rendered
+  `attempt 2/2 (prior stopReason: completed; previous output rejected)` line distinguish a
+  corrective retry from a transient one. The final failed reply is reported with
+  `status: 'invalid-output'`.
+- **Prompt-only workdir guidance for the disposable copy.** When the reviewer works on the
+  isolated copy, the prompt now tells it not to pass the copy path as a shell tool's
+  `workdir`/`cwd` parameter, because the copy lies outside the session project and the approval
+  layer may refuse the call; it should change directory inside the command
+  (`Set-Location -LiteralPath '<copy>'` on PowerShell, `cd '<copy>'` on POSIX shell) or use
+  explicit paths inside the copy. The existing no-links and no-writes-outside rules are
+  unchanged. **This is mitigation only and not an approval-policy change**: `lib/approval.js`,
+  the gate, exemptions and classification are untouched, an approval refusal for a path
+  outside the session project may still occur, and a formal workdir handling fix is deferred
+  to a separate work unit.
+- **Release/docs status corrected.** 0.5.1 was deployed to the running DSH 0.4.0-alpha.2
+  host and a real post-restart `workflow_review` passed with overall 9.14, parsed from the
+  reviewer's final text. README, `docs/ROADMAP.md` and `docs/PITFALLS.md` now record that live
+  verification instead of saying the alpha path had not been live-reviewed or deployed. The
+  stable DSH 0.3.0-rc.5 line remains retained from its published provider contract and covered
+  by stable-shaped unit tests only: it is **not installed or live-tested**. `version` is 0.5.2;
+  `engines.dsh` and the peer ranges are unchanged. This entry records the release; it is **not
+  deployed by this change**.
 
 ## [0.5.1] — 2026-12-26
 
@@ -62,8 +118,12 @@ live until it has been synced and DSH restarted.
   `"^0.3.0-rc.5 || ^0.4.0-alpha.2"`, validated with semver to include both verified lines
   (`0.3.0-rc.5` and `0.4.0-alpha.2`) and exclude older lines; the optional `react` peer is
   `"^18.2.0 || ^19.3.1"` so the current React 19 client runtime and the old React 18
-  runtime are both covered. This entry records the release; it was not deployed by this
-  change.
+  runtime are both covered. This entry records the release; it was not deployed by that
+  change at the time. **Later status (2026-12-26):** 0.5.1 was deployed to the running
+  DSH 0.4.0-alpha.2 host and live-verified after a restart — a real `workflow_review` passed
+  with overall 9.14, parsed from the reviewer's final text, so the alpha text path is live
+  proven. The stable DSH 0.3.0-rc.5 line remains not installed or live-tested
+  (published-provider-contract and stable-shaped unit tests only).
 
 ## [0.5.0] — 2026-11-19
 

@@ -179,8 +179,13 @@ sees only uncommitted changes, so a committed path is invisible and must still b
 change edits a file an earlier PASS covered, that earlier PASS becomes `stale` and must be reviewed
 again.
 
-A reviewer child that stops with `error` or `aborted` is retried **at most once**; the result reports
-`attempts` and `stopReason`, and `workflow_review` prints the retry record after its PASS/FAIL line.
+A reviewer child that stops with `error` or `aborted` is retried **at most once**; on a host without
+native structured output, a completed child whose final message is unparseable or violates
+`REVIEW_OUTPUT_SCHEMA` is rejected and also retried **at most once**, with concise corrective feedback
+and within that **same two-attempt ceiling** — there is never a third child. A schema-invalid output
+can never pass. The result reports `attempts`, `maxAttempts`, `stopReason` and `priorStopReason`
+(plus `priorOutputRejected` for a corrective retry), and `workflow_review` prints the retry record
+after its PASS/FAIL line.
 
 ### ② Context isolation
 

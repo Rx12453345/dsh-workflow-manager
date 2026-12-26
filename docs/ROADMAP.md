@@ -156,8 +156,8 @@ still only source-level for the **new** controls is the nine-item B5.4 walkthrou
 **lost-update** re-test — change approval strength and then risk threshold within one round-trip,
 refresh, and confirm both are the new values (NEXT-STEPS.md:2117–2143).
 
-### Structured-output contracts — dual-path status (2026-12-26)
-The host contract differs between the two supported DSH lines, and 0.5.1 selects its path per
+### Structured-output contracts — dual-path status (2026-12-26, updated for 0.5.2)
+The host contract differs between the two supported DSH lines, and 0.5.1+ selects its path per
 review from `subagents.getProvider(provider)?.capabilities?.outputSchema` — there is no DSH
 version-string check.
 
@@ -168,13 +168,39 @@ version-string check.
   `REVIEW_OUTPUT_SCHEMA` to the prompt, and parses the final text (raw JSON, or one whole-reply
   JSON fence; prose mixed with JSON fails closed). **What is proven:** the failure was
   live-probed on alpha.2 under 0.5.0 with a read-only `workflow_review` call — PASS only because
-  the reviewer read the schema from source and emitted raw JSON — and the new implementation is
-  covered by unit tests and the smoke test. **What is not proven:** no real-host review has run
-  the new dual-path build yet; deployment and a live alpha.2 review remain outstanding.
+  the reviewer read the schema from source and emitted raw JSON. **0.5.1 was then deployed to
+  the running alpha.2 host and live-verified after a restart: a real post-restart
+  `workflow_review` passed with overall 9.14, parsed from the reviewer's final text.** The
+  implementation is also covered by unit tests and the smoke test.
+- **Round 1 hardening (0.5.2, in source; not yet deployed or live-tested).** On the alpha text
+  path the raw parsed object is now validated against `REVIEW_OUTPUT_SCHEMA` before
+  normalisation and fails closed: required top-level and nested fields, `additionalProperties:
+  false` at every closed object level, array/item types, string/number/boolean types, the
+  `severity` enum and finite numbers are checked, with bounded `path`/`message` violations. A
+  schema-invalid payload cannot pass even with all-10 scores; the outcome after the budget is
+  `status: 'invalid-output'`, `passed: false`, `verdict: null`, with the raw reply preserved.
+  A completed alpha reply that is unparseable or schema-invalid now spends the next attempt
+  (only within the unchanged, shared 2-attempt ceiling) on a fresh reviewer with concise
+  corrective feedback (rejection, bounded violation paths, raw-JSON-only restatement; no
+  rejected scores reused). Transient `error`/`aborted` retries, contamination, cancellation,
+  disposal and the snapshot fence behave as before; there is no third child. The native stable
+  path's normal behavior is unchanged. **What is verified for 0.5.2:** the repository's unit
+  tests and the smoke test only. **What is not verified:** live behavior of the validation and
+  corrective retry on alpha.2 (or stable) — that waits for the 0.5.2 copy to be synced and a
+  real review to run.
+- **Workdir prompt mitigation (0.5.2, prompt only — not an approval-policy change).** For the
+  disposable copied workspace the reviewer prompt now warns against passing the copy path as a
+  shell tool's `workdir`/`cwd` parameter (the copy is outside the session project and the
+  approval layer may refuse the call), and suggests `Set-Location -LiteralPath '<copy>'` /
+  `cd '<copy>'` inside the command or explicit paths inside the copy. The underlying llm-only
+  approval behavior, classification and exemptions are untouched; an approval refusal remains
+  possible and a formal workdir handling fix is deliberately deferred to a later work unit.
+  Verified by unit tests only; not a live claim.
 - **Stable line (DSH 0.3.0-rc.5)** still advertises `capabilities.outputSchema: true`, accepts
   `outputSchema` and returns `result.structured`. The original native path is retained, chosen
   only when the provider advertises the capability, and pinned by stable-shaped unit tests
-  against the published provider contract. It was not installed or live-tested for this release.
+  against the published provider contract. It was **not installed or live-tested** for 0.5.1
+  or 0.5.2.
 
 Related, verified limitation: the model-facing `subagent` tool does **not** accept `outputSchema`
 at all, which is one concrete reason `workflow_review` exists rather than a prompt asking reviewers

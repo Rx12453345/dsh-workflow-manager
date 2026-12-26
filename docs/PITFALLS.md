@@ -75,8 +75,32 @@ string. Stable (true): send `outputSchema` and read `result.structured`; current
 `REVIEW_OUTPUT_SCHEMA`, and parse the final text blocks. The text parser tolerates **only** raw
 JSON or one whole-reply Markdown JSON code fence (tagged `json` or untagged); prose mixed with
 JSON, multiple fences and non-object JSON fail closed, and a prose "pass" is never a pass.
-**VERIFIED offline** by both-shaped unit and smoke tests; the new path has not yet been
-live-reviewed on alpha.2.
+**VERIFIED offline** by both-shaped unit and smoke tests, and **live on alpha.2**: 0.5.1 was
+deployed to the running DSH 0.4.0-alpha.2 host and a real post-restart `workflow_review`
+passed with overall 9.14, parsed from the reviewer's final text. Stable DSH 0.3.0-rc.5 is
+still **not installed or live-tested** (published provider contract and stable-shaped unit
+tests only).
+
+**Round 1 hardening (0.5.2, source + unit/smoke tests only — not yet live-verified).** On the
+alpha text path the parsed raw reviewer object is now validated against
+`REVIEW_OUTPUT_SCHEMA` before normalisation and fails closed: an unknown property, a missing
+required top-level or nested field, a wrong type, a non-finite number or an invalid
+`severity` enum rejects the output even when its scores are all 10. A completed reply that is
+unparseable or schema-invalid is rejected and, only within the unchanged 2-attempt ceiling
+shared with transient `error`/`aborted` retries, retried once with concise corrective
+feedback (rejection, bounded violation paths, raw-JSON-only restatement); no rejected scores
+are reused, contamination or cancellation never retries, and there is no third child. The
+final invalid outcome is `status: 'invalid-output'` with the raw reply and violations kept
+(bounded). The native stable path's normal behavior is unchanged.
+
+**Workdir guidance in the prompt is mitigation only, not an approval-policy fix.** When the
+reviewer works on the disposable copy, the prompt now warns it not to pass the copy path as a
+shell tool's `workdir`/`cwd` parameter (the copy is outside the session project and the
+llm-only approval layer may refuse the call), and suggests `Set-Location -LiteralPath '<copy>'`
+on PowerShell, `cd '<copy>'` on a POSIX shell inside the command, or explicit paths inside
+the copy. `lib/approval.js`, the gate, classification and exemptions are untouched: an
+approval refusal for a path outside the session project remains possible, and a formal
+workdir handling fix is deferred to a later work unit.
 
 **A start failure keeps four REAL frames.** The detail appended `error.stack.split('\n').slice(0, 4)`,
 and an Error's stack begins with its `"<Name>: <message>"` header — so one of the four slots

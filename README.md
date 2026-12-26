@@ -66,18 +66,33 @@ a DSH version string.
 
 - **Stable line (DSH 0.3.0-rc.5 — the npm `latest`/`next` version at audit time):** the
   `spawn` provider advertises `capabilities.outputSchema: true`; the request carries
-  `outputSchema` and the terminal result returns `result.structured`. That old path is
-  retained unchanged.
+  `outputSchema` and the terminal result returns `result.structured`. That native path is
+  retained unchanged. It is covered by stable-shaped unit tests against the published
+  provider contract only; it is **not installed or live-tested**.
 - **Current alpha line (DSH 0.4.0-alpha.2):** `outputSchema` and `structured` were
   removed. The request omits `outputSchema`, the reviewer prompt embeds a JSON-only
   final-response contract generated from `REVIEW_OUTPUT_SCHEMA`, and the verdict is
   parsed from the final text blocks (raw JSON, or one whole-reply JSON fence).
 
 The alpha.2 failure was reproduced with a live read-only `workflow_review` probe under
-0.5.0, and the new implementation is unit- and smoke-tested. The stable RC.5 path is
-retained based on its published provider contract and covered by stable-shaped unit
-tests; it was not installed or live-tested for this release. `package.json` declares
-`engines.dsh` covering both lines.
+0.5.0. **0.5.1 was then deployed to the running alpha.2 host and live-reviewed after a
+restart: a real `workflow_review` passed with overall 9.14, parsed from the reviewer's final
+text** — the alpha text path is live verified. **0.5.2 adds schema validation of the parsed
+raw object before normalisation (fail closed) and a bounded corrective retry** for an
+unparseable or schema-invalid completed reply on that alpha path, sharing the existing
+2-attempt ceiling with transient `error`/`aborted` retries; a payload with high scores but a
+missing/extra/wrong-typed field or a bad `severity` enum can never pass. Those 0.5.2 changes
+are unit- and smoke-tested in the repository; the installed copy changes only when the
+profile is synced and DSH restarted. The stable RC.5 path remains not installed or
+live-tested. `package.json` declares `engines.dsh` covering both lines.
+
+When the reviewer works on the disposable copied workspace, its prompt also asks it not to
+pass the copy path as a shell tool's `workdir`/`cwd` parameter (the copy lies outside the
+session project and the approval layer may refuse the call); it can use
+`Set-Location -LiteralPath '<copy>'` on PowerShell, `cd '<copy>'` on a POSIX shell inside the
+command, or explicit paths inside the copy. That is prompt guidance only, **not an
+approval-policy change**: the approval classification, exemptions and gate are untouched, and
+a refusal for a path outside the session project may still occur.
 
 ### What you should see after installing
 

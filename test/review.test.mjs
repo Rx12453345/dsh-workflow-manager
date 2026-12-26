@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 import {
   aggregateScore,
   decideVerdict,
+  validateReviewOutput,
   normaliseReview,
   buildReviewPrompt,
   runReview,
@@ -183,6 +184,73 @@ function sequencedSubagents({
           },
         }
       },
+    },
+  }
+}
+
+/** A minimal schema-valid review payload; override one field at a time to test a violation. */
+const validReview = (overrides = {}) => ({ perDimension: allAt(9), issues: [], ...overrides })
+
+/**
+ * A fake whose successive children return SCRIPTED replies, in order.
+ *
+ * Each `steps` entry is `{ text }` for the current-alpha text protocol (or `{ structured }`
+ * with `nativeStructuredOutput: true`), optionally with `{ stopReason, diagnostic }`. The
+ * default reply is empty text with `stopReason: 'completed'`.
+ *
+ * `api: 'startActivation'` exposes ONLY the current host's flat-spec entry point and records
+ * the spec, so corrective retry and attempt accounting are pinned on both host call shapes.
+ * The default is the current-alpha shape: no `getProvider`, no `outputSchema`, and no
+ * fabricated `structured` field.
+ */
+function scriptedSubagents(steps, { nativeStructuredOutput = false, api = 'start' } = {}) {
+  const calls = { start: 0, dispose: 0, requests: [], specs: [] }
+  const terminalFor = index => {
+    const step = steps[Math.min(index, steps.length - 1)] ?? {}
+    const stopReason = step.stopReason ?? 'completed'
+    const common = {
+      stopReason,
+      ...(step.diagnostic === undefined ? {} : { diagnostic: step.diagnostic }),
+    }
+    if (nativeStructuredOutput) {
+      return {
+        ...common,
+        output: [],
+        ...(step.structured === undefined ? {} : { structured: step.structured }),
+      }
+    }
+    return { ...common, output: [{ type: 'text', text: step.text ?? '' }] }
+  }
+  const startChild = async request => {
+    const index = calls.start
+    calls.start += 1
+    calls.requests.push(request)
+    return {
+      id: `child-${calls.start}`,
+      result: Promise.resolve(terminalFor(index)),
+      async dispose() {
+        calls.dispose += 1
+      },
+    }
+  }
+  return {
+    calls,
+    service: {
+      ...(nativeStructuredOutput
+        ? { getProvider: name => ({ id: name, capabilities: { outputSchema: true } }) }
+        : {}),
+      ...(api === 'startActivation'
+        ? {
+            async startActivation(spec) {
+              calls.specs.push(spec)
+              return startChild(spec)
+            },
+          }
+        : {
+            async start(_provider, request) {
+              return startChild(request)
+            },
+          }),
     },
   }
 }
@@ -502,6 +570,219 @@ test('a reviewer that scores ONLY undeclared dimensions cannot pass', () => {
 })
 
 // ---------------------------------------------------------------------------
+// schema validation of the raw reviewer output
+// ---------------------------------------------------------------------------
+
+test('validateReviewOutput accepts minimal and full schema-valid objects', () => {
+  assert.deepEqual(validateReviewOutput({ perDimension: allAt(8), issues: [] }), {
+    valid: true,
+    errors: [],
+  })
+
+  const full = {
+    perDimension: allAt(8),
+    issues: [
+      {
+        where: 'lib/a.js:10',
+        what: 'wrong result',
+        fix: 'return the right one',
+        severity: 'major',
+        dimension: 'correctness',
+        reachable: true,
+        reach: 'call f(2)',
+      },
+      {
+        where: 'lib/b.js:2',
+        what: 'style only',
+        fix: 'rename',
+        severity: 'minor',
+        reachable: false,
+        reach: 'a hand-written payload only',
+      },
+    ],
+    verified: ['ran node run-unit-tests.mjs'],
+    observations: ['a note'],
+    recommendation: 'ship it',
+  }
+  assert.deepEqual(validateReviewOutput(full), { valid: true, errors: [] })
+})
+
+test('validateReviewOutput adds no constraint the schema does not state', () => {
+  // `score` is declared only as a number ("0-10" is a description, not a minimum/maximum),
+  // so a validator that invented a range would reject a schema-valid payload. Optional
+  // fields (verified/observations/recommendation/issue.dimension) may all be absent.
+  assert.equal(validateReviewOutput({ perDimension: allAt(100), issues: [] }).valid, true)
+  assert.equal(validateReviewOutput({ perDimension: allAt(-2), issues: [] }).valid, true)
+  assert.equal(validateReviewOutput({ perDimension: [], issues: [] }).valid, true)
+})
+
+test('validateReviewOutput reports missing required fields at the top level and nested levels', () => {
+  const missingIssues = validateReviewOutput({ perDimension: allAt(8) })
+  assert.equal(missingIssues.valid, false)
+  assert.ok(
+    missingIssues.errors.some(error => error.path === '$.issues' && /required property/.test(error.message)),
+    JSON.stringify(missingIssues.errors),
+  )
+
+  const missingPerDimension = validateReviewOutput({ issues: [] })
+  assert.equal(missingPerDimension.valid, false)
+  assert.ok(missingPerDimension.errors.some(error => error.path === '$.perDimension'))
+
+  const missingRationale = validateReviewOutput(
+    validReview({ perDimension: [{ dimension: 'correctness', score: 10 }] }),
+  )
+  assert.equal(missingRationale.valid, false)
+  assert.deepEqual(
+    missingRationale.errors.map(error => error.path),
+    ['$.perDimension[0].rationale'],
+  )
+
+  // Every required issue field is actually required, one omission at a time.
+  const completeIssue = {
+    where: 'a.js:1',
+    what: 'x',
+    fix: 'y',
+    severity: 'major',
+    reachable: true,
+    reach: 'call X',
+  }
+  for (const field of ['where', 'what', 'fix', 'severity', 'reachable', 'reach']) {
+    const partial = { ...completeIssue }
+    delete partial[field]
+    const result = validateReviewOutput(validReview({ issues: [partial] }))
+    assert.equal(result.valid, false, `missing issues[0].${field} was accepted`)
+    assert.ok(
+      result.errors.some(error => error.path === `$.issues[0].${field}`),
+      `missing issues[0].${field}: ${JSON.stringify(result.errors)}`,
+    )
+  }
+})
+
+test('validateReviewOutput rejects wrong types, non-finite numbers and a bad severity enum', () => {
+  const issue = {
+    where: 'a.js:1',
+    what: 'x',
+    fix: 'y',
+    severity: 'major',
+    reachable: true,
+    reach: 'call X',
+  }
+  const cases = [
+    [validReview({ perDimension: 'nine' }), '$.perDimension'],
+    [validReview({ perDimension: [{ dimension: 'correctness', score: '10', rationale: 'ok' }] }), '$.perDimension[0].score'],
+    [validReview({ perDimension: [{ dimension: 'correctness', score: Number.NaN, rationale: 'ok' }] }), '$.perDimension[0].score'],
+    [validReview({ perDimension: [{ dimension: 'correctness', score: Number.POSITIVE_INFINITY, rationale: 'ok' }] }), '$.perDimension[0].score'],
+    [validReview({ perDimension: [{ dimension: 7, score: 10, rationale: 'ok' }] }), '$.perDimension[0].dimension'],
+    [validReview({ issues: {} }), '$.issues'],
+    [validReview({ issues: [{ ...issue, severity: 'critical' }] }), '$.issues[0].severity'],
+    [validReview({ issues: [{ ...issue, reachable: 'yes' }] }), '$.issues[0].reachable'],
+    [validReview({ issues: [{ ...issue, dimension: 5 }] }), '$.issues[0].dimension'],
+    [validReview({ verified: 'ran tests' }), '$.verified'],
+    [validReview({ verified: ['ok', 3] }), '$.verified[1]'],
+    [validReview({ observations: [null] }), '$.observations[0]'],
+    [validReview({ recommendation: 42 }), '$.recommendation'],
+    [null, '$'],
+    [[], '$'],
+    ['PASS', '$'],
+    [42, '$'],
+    [new Date(0), '$'],
+  ]
+  for (const [value, path] of cases) {
+    const result = validateReviewOutput(value)
+    assert.equal(result.valid, false, `accepted ${JSON.stringify(value)}`)
+    assert.ok(
+      result.errors.some(error => error.path === path),
+      `expected a violation at ${path}; got ${JSON.stringify(result.errors)}`,
+    )
+  }
+  const severity = validateReviewOutput(validReview({ issues: [{ ...issue, severity: 'critical' }] }))
+  assert.match(severity.errors[0].message, /"blocker", "major", "minor"/)
+  const nonFinite = validateReviewOutput(
+    validReview({ perDimension: [{ dimension: 'correctness', score: Number.NaN, rationale: 'ok' }] }),
+  )
+  assert.match(nonFinite.errors[0].message, /finite number/)
+})
+
+test('validateReviewOutput rejects unknown properties at every object level the schema closes', () => {
+  const issue = {
+    where: 'a.js:1',
+    what: 'x',
+    fix: 'y',
+    severity: 'major',
+    reachable: true,
+    reach: 'call X',
+  }
+  const cases = [
+    [{ ...validReview({ perDimension: allAt(10) }), headline: 10 }, '$.headline'],
+    [validReview({ perDimension: [{ ...allAt(10)[0], weight: 2 }] }), '$.perDimension[0].weight'],
+    [validReview({ issues: [{ ...issue, note: 'extra' }] }), '$.issues[0].note'],
+  ]
+  for (const [value, path] of cases) {
+    const result = validateReviewOutput(value)
+    assert.equal(result.valid, false)
+    assert.ok(
+      result.errors.some(error => error.path === path && /additionalProperties is false/.test(error.message)),
+      `expected ${path}; got ${JSON.stringify(result.errors)}`,
+    )
+  }
+})
+
+test('an all-10 payload with one schema violation is invalid, and normaliseReview never turns it into findings', () => {
+  const brokenPayloads = [
+    { ...validReview({ perDimension: allAt(10) }), headline: 10 },
+    validReview({
+      perDimension: allAt(10),
+      issues: [
+        {
+          where: 'a.js:1',
+          what: 'x',
+          fix: 'y',
+          severity: 'critical',
+          reachable: false,
+          reach: 'n/a',
+        },
+      ],
+    }),
+    validReview({
+      perDimension: allAt(10).map((entry, index) =>
+        index === 0 ? { ...entry, score: '10' } : entry,
+      ),
+    }),
+    { perDimension: allAt(10) },
+  ]
+  for (const broken of brokenPayloads) {
+    const result = validateReviewOutput(broken)
+    assert.equal(result.valid, false)
+
+    const normalised = normaliseReview({ output: [{ type: 'text', text: JSON.stringify(broken) }] })
+    assert.equal(normalised.parsed, true, 'the JSON itself parsed')
+    assert.equal(normalised.schemaValid, false)
+    assert.ok(normalised.schemaErrors.length > 0)
+    assert.deepEqual(normalised.perDimension, [], 'malformed scores must not become usable findings')
+    assert.deepEqual(normalised.issues, [])
+    assert.equal(normalised.raw, JSON.stringify(broken))
+  }
+})
+
+test('validateReviewOutput bounds the violations it reports', () => {
+  const manyExtra = { perDimension: allAt(8), issues: [] }
+  for (let index = 0; index < 50; index += 1) manyExtra[`unknownField${index}`] = index
+  const result = validateReviewOutput(manyExtra)
+  assert.equal(result.valid, false)
+  assert.ok(result.errors.length > 0 && result.errors.length <= 20, `errors: ${result.errors.length}`)
+  for (const error of result.errors) {
+    assert.ok(typeof error.path === 'string' && error.path.length <= 120)
+    assert.ok(typeof error.message === 'string' && error.message.length <= 200)
+  }
+
+  const longName = 'x'.repeat(500)
+  const longKey = validateReviewOutput({ ...validReview({}), [longName]: true })
+  assert.equal(longKey.valid, false)
+  assert.ok(longKey.errors[0].path.length <= 120)
+  assert.ok(longKey.errors[0].message.length <= 200)
+})
+
+// ---------------------------------------------------------------------------
 // normalisation
 // ---------------------------------------------------------------------------
 
@@ -510,6 +791,8 @@ test('normaliseReview accepts the legacy structured value the stable host return
     structured: { perDimension: allAt(8), issues: [], verified: ['ran npm test'] },
   })
   assert.equal(normalised.parsed, true)
+  assert.equal(normalised.schemaValid, true)
+  assert.deepEqual(normalised.schemaErrors, [])
   assert.equal(normalised.perDimension.length, DEFAULT_DIMENSIONS.length)
   assert.deepEqual(normalised.verified, ['ran npm test'])
 })
@@ -520,6 +803,7 @@ test('normaliseReview keeps the legacy structured value ahead of the final text'
     output: [{ type: 'text', text: 'PASS' }],
   })
   assert.equal(normalised.parsed, true)
+  assert.equal(normalised.schemaValid, true)
   assert.equal(normalised.perDimension[0].score, 8)
 })
 
@@ -529,6 +813,7 @@ test('normaliseReview parses raw JSON from the current host final text blocks', 
     output: [{ type: 'text', text: JSON.stringify({ perDimension: allAt(9), issues: [] }) }],
   })
   assert.equal(normalised.parsed, true)
+  assert.equal(normalised.schemaValid, true)
   assert.equal(normalised.perDimension[0].score, 9)
   assert.equal(normalised.raw, '')
 })
@@ -545,6 +830,7 @@ test('normaliseReview accepts one whole-reply JSON code fence, tagged or untagge
   ]) {
     const normalised = normaliseReview({ output: [{ type: 'text', text }] })
     assert.equal(normalised.parsed, true, `fence rejected: ${JSON.stringify(text)}`)
+    assert.equal(normalised.schemaValid, true)
     assert.equal(normalised.perDimension[0].score, 9)
   }
 })
@@ -568,6 +854,8 @@ test('normaliseReview fails closed on prose mixed with JSON, prose PASS, and non
   for (const text of rejected) {
     const normalised = normaliseReview({ output: [{ type: 'text', text }] })
     assert.equal(normalised.parsed, false, `accepted text: ${JSON.stringify(text)}`)
+    assert.equal(normalised.schemaValid, false)
+    assert.equal(typeof normalised.parseError, 'string')
     assert.deepEqual(normalised.perDimension, [])
     assert.equal(typeof normalised.raw, 'string')
   }
@@ -576,15 +864,75 @@ test('normaliseReview fails closed on prose mixed with JSON, prose PASS, and non
 test('normaliseReview marks an unparseable reply as unparsed and keeps the raw text', () => {
   const normalised = normaliseReview({ output: [{ type: 'text', text: 'It looks fine to me.' }] })
   assert.equal(normalised.parsed, false)
+  assert.equal(normalised.schemaValid, false)
+  assert.match(normalised.parseError, /not a JSON object/)
   assert.deepEqual(normalised.perDimension, [])
   assert.match(normalised.raw, /looks fine/)
 })
 
-test('normaliseReview coerces an unknown severity to major', () => {
+test('normaliseReview rejects an unknown severity instead of coercing it into usable findings', () => {
+  // UPDATED FOR ROUND 1. The old permissive normaliser defaulted `severity: 'catastrophic'`
+  // to `major`, which made a schema-invalid payload look like a valid finding. Validation now
+  // runs on the raw object first; a malformed severity is reported and nothing is coerced.
   const normalised = normaliseReview({
     structured: { perDimension: allAt(8), issues: [{ where: 'x', what: 'y', fix: 'z', severity: 'catastrophic' }] },
   })
-  assert.equal(normalised.issues[0].severity, 'major')
+  assert.equal(normalised.parsed, true)
+  assert.equal(normalised.schemaValid, false)
+  assert.deepEqual(normalised.issues, [], 'the malformed raw issue must not be coerced into a finding')
+  assert.ok(
+    normalised.schemaErrors.some(error => error.path === '$.issues[0].severity'),
+    JSON.stringify(normalised.schemaErrors),
+  )
+})
+
+test('normaliseReview keeps an invalid raw reply visible but bounded', () => {
+  const huge = JSON.stringify({
+    perDimension: allAt(10),
+    issues: [],
+    padding: 'y'.repeat(10000),
+  })
+  const normalised = normaliseReview({ output: [{ type: 'text', text: huge }] })
+  assert.equal(normalised.parsed, true)
+  assert.equal(normalised.schemaValid, false)
+  assert.ok(normalised.raw.length <= 4000, `raw replies stay capped; got ${normalised.raw.length}`)
+  assert.ok(normalised.schemaErrors.length > 0)
+})
+
+test('normaliseReview keeps schema-valid optional fields and issue fields intact', () => {
+  const full = {
+    perDimension: allAt(8),
+    issues: [
+      {
+        where: 'a.js:1',
+        what: 'x',
+        fix: 'y',
+        severity: 'blocker',
+        dimension: 'correctness',
+        reachable: true,
+        reach: 'call X',
+      },
+    ],
+    verified: ['ran tests'],
+    observations: ['note'],
+    recommendation: 'fix first',
+  }
+  const normalised = normaliseReview({ structured: full })
+  assert.equal(normalised.schemaValid, true)
+  assert.deepEqual(normalised.issues, [
+    {
+      where: 'a.js:1',
+      what: 'x',
+      fix: 'y',
+      severity: 'blocker',
+      dimension: 'correctness',
+      reachable: true,
+      reach: 'call X',
+    },
+  ])
+  assert.deepEqual(normalised.verified, ['ran tests'])
+  assert.deepEqual(normalised.observations, ['note'])
+  assert.equal(normalised.recommendation, 'fix first')
 })
 
 // ---------------------------------------------------------------------------
@@ -645,6 +993,127 @@ test('the stable prompt does not ask for raw-JSON final text', () => {
   assert.doesNotMatch(stable, /ONE raw JSON object/)
   assert.doesNotMatch(stable, /submission or structured-output tool/)
   assert.equal(stable, buildReviewPrompt({ feature: 'x', nativeStructuredOutput: true }))
+})
+
+test('the sandboxed prompt warns against a shell workdir/cwd at the copy, without claiming an approval-policy change', () => {
+  const copy = 'C:/Users/example/AppData/Local/Temp/dsh-review-abc123'
+  // The guidance applies whenever the reviewer works on the disposable copy — on the alpha
+  // text path AND on the native stable path (which still gets no raw-JSON contract).
+  for (const nativeStructuredOutput of [false, true]) {
+    const prompt = buildReviewPrompt({
+      feature: 'x',
+      sandboxed: true,
+      workspaceDir: copy,
+      nativeStructuredOutput,
+    })
+    assert.match(prompt, /do NOT pass the copy path as the shell tool/)
+    assert.match(prompt, /`workdir`\/`cwd` parameter/)
+    assert.match(prompt, /outside the session project/)
+    assert.match(prompt, /approval layer may refuse/)
+    assert.ok(prompt.includes(`Set-Location -LiteralPath '${copy}'`), 'PowerShell in-command cd example')
+    assert.ok(prompt.includes(`cd '${copy}'`), 'POSIX in-command cd example')
+    assert.match(prompt, /explicit paths inside the copy/)
+    assert.match(prompt, /does not change the approval policy/)
+    assert.doesNotMatch(prompt, /approval (?:policy|layer)[^.]*\b(?:relaxed|bypassed|disabled|widened)\b/i)
+    // The existing no-links / no-writes-outside rules are kept, not replaced.
+    assert.match(prompt, /Do not create a directory junction, symbolic link, hardlink/)
+    assert.match(prompt, /Do not delete, move, rename or write anything outside that copy/)
+    if (nativeStructuredOutput) {
+      assert.doesNotMatch(prompt, /## Required final response/)
+      assert.doesNotMatch(prompt, /ONE raw JSON object/)
+    }
+  }
+
+  // A copy path containing an apostrophe must still yield valid suggested commands: PowerShell
+  // doubles the quote, a POSIX shell closes/escapes/reopens it. The raw unescaped form must not
+  // appear inside either example.
+  const quotedCopy = "C:/Users/O'Brien/AppData/Local/Temp/dsh-review-abc123"
+  const quotedPrompt = buildReviewPrompt({
+    feature: 'x',
+    sandboxed: true,
+    workspaceDir: quotedCopy,
+    nativeStructuredOutput: false,
+  })
+  assert.ok(
+    quotedPrompt.includes(
+      "Set-Location -LiteralPath 'C:/Users/O''Brien/AppData/Local/Temp/dsh-review-abc123'",
+    ),
+    'PowerShell example escapes the apostrophe by doubling it',
+  )
+  assert.ok(
+    quotedPrompt.includes("cd 'C:/Users/O'\\''Brien/AppData/Local/Temp/dsh-review-abc123'"),
+    'POSIX example closes the quote, escapes the apostrophe and reopens it',
+  )
+  assert.equal(quotedPrompt.includes("LiteralPath 'C:/Users/O'Brien/"), false)
+  assert.equal(quotedPrompt.includes("cd 'C:/Users/O'Brien/"), false)
+})
+
+test('the unsandboxed prompt has no workdir guidance for a disposable copy', () => {
+  for (const nativeStructuredOutput of [false, true]) {
+    const prompt = buildReviewPrompt({
+      feature: 'x',
+      workspaceDir: 'C:/project',
+      nativeStructuredOutput,
+    })
+    assert.doesNotMatch(prompt, /workdir/)
+    assert.doesNotMatch(prompt, /approval layer may refuse/)
+    assert.doesNotMatch(prompt, /does not change the approval policy/)
+    assert.match(prompt, /The project is at: C:\/project/)
+  }
+})
+
+test('buildReviewPrompt renders bounded correction feedback only when given it on the alpha path', () => {
+  const base = { feature: 'x', nativeStructuredOutput: false }
+  const first = buildReviewPrompt(base)
+  assert.doesNotMatch(first, /Correction required/)
+  assert.doesNotMatch(first, /previous final message was REJECTED/)
+
+  const schema = buildReviewPrompt({
+    ...base,
+    retryFeedback: {
+      kind: 'schema-invalid',
+      errors: Array.from({ length: 12 }, (_, index) => ({
+        path: `$.issues[${index}]`,
+        message: `bad "${index}"`,
+      })),
+      omitted: 5,
+    },
+  })
+  assert.match(schema, /## Correction required — the previous final message was REJECTED/)
+  assert.match(schema, /previous reviewer attempt completed/)
+  assert.match(schema, /violated REVIEW_OUTPUT_SCHEMA/)
+  assert.match(schema, /\$\.issues\[0\]/)
+  assert.match(schema, /\+5 more violation/)
+  assert.equal((schema.match(/^- \$\.issues\[/gm) || []).length, 8, 'only eight violations are quoted')
+  assert.match(schema, /ONE raw JSON object and nothing else/)
+  assert.match(schema, /no\s+Markdown code fence/)
+  assert.ok(schema.startsWith(first), 'the correction is appended to the same request, which stays intact')
+
+  const unparseable = buildReviewPrompt({ ...base, retryFeedback: { kind: 'unparseable' } })
+  assert.match(unparseable, /it was not one/)
+  assert.match(unparseable, /ONE raw JSON object and nothing else/)
+
+  // The stable path never asks for raw JSON, so it never carries a raw-JSON correction.
+  const stable = buildReviewPrompt({
+    feature: 'x',
+    nativeStructuredOutput: true,
+    retryFeedback: { kind: 'unparseable' },
+  })
+  assert.doesNotMatch(stable, /Correction required/)
+  // Unknown feedback renders nothing instead of inventing a correction.
+  assert.equal(buildReviewPrompt({ ...base, retryFeedback: { kind: 'other' } }), first)
+
+  // A path/message is untrusted payload-derived text: it is printed as bounded plain text and
+  // never wrapped in Markdown backticks that its own content could unbalance.
+  const quoted = buildReviewPrompt({
+    ...base,
+    retryFeedback: {
+      kind: 'schema-invalid',
+      errors: [{ path: '$.issues[0].x`y', message: 'bad `message`' }],
+      omitted: 0,
+    },
+  })
+  assert.match(quoted, /^- \$\.issues\[0\]\.x`y: bad `message`$/m)
 })
 
 test('step 4 points at a file list only when a list was rendered', () => {
@@ -1085,13 +1554,370 @@ test('runReview reports a start failure instead of throwing', async () => {
   assert.doesNotMatch(outcome.detail.split('\n')[1] ?? '', /^Error: /, 'the second line is a frame, not the header')
 })
 
-test('an unparseable reviewer reply fails the gate with the raw text preserved', async () => {
-  const { service } = fakeSubagents({ stopReason: 'completed' })
-  const outcome = await runReview({ ...baseRun, subagents: service })
+test('an unparseable reviewer reply spends the one corrective retry, then fails with the last raw text preserved', async () => {
+  // UPDATED FOR ROUND 1: an unparseable completed reply is no longer final on the first child.
+  // It is rejected and retried once with corrective feedback; when the retry is prose too the
+  // outcome is a fail-closed `invalid-output` with the LAST raw reply attached.
+  const { calls, service } = scriptedSubagents([{ text: 'It looks fine to me.' }, { text: 'still just prose' }])
+  const outcome = await runReview({ ...baseRun, subagents: service, retryDelayMs: 0 })
 
+  assert.equal(outcome.ok, false)
   assert.equal(outcome.passed, false)
+  assert.equal(outcome.status, 'invalid-output')
+  assert.equal(outcome.verdict, null)
   assert.equal(outcome.review.parsed, false)
+  assert.equal(outcome.review.schemaValid, false)
+  assert.equal(outcome.review.raw, 'still just prose')
   assert.match(outcome.reason, /did not return the required JSON/)
+  assert.equal(calls.start, 2, 'one corrective retry on the alpha text path')
+  assert.equal(calls.dispose, 2)
+  assert.equal(outcome.attempts, 2)
+  assert.equal(outcome.maxAttempts, 2)
+})
+
+// ---------------------------------------------------------------------------
+// schema validation in runReview + bounded corrective retry
+// ---------------------------------------------------------------------------
+
+test('a schema-invalid all-10 reply with an extra property never passes, and there is no third child', async () => {
+  const invalid = { perDimension: allAt(10), issues: [], headline: 10 }
+  const { calls, service } = scriptedSubagents([
+    { text: JSON.stringify(invalid) },
+    { text: JSON.stringify(invalid) },
+    // A valid third reply is scripted but must NEVER be reached, even though maxAttempts asks for 5.
+    { text: JSON.stringify(validReview({ perDimension: allAt(10) })) },
+  ])
+  const outcome = await runReview({ ...baseRun, subagents: service, retryDelayMs: 0, maxAttempts: 5 })
+
+  assert.equal(outcome.ok, false)
+  assert.equal(outcome.passed, false, 'malformed output must never pass, even with all-10 scores')
+  assert.equal(outcome.status, 'invalid-output')
+  assert.equal(outcome.verdict, null, 'no verdict is computed from a schema-invalid payload')
+  assert.equal(outcome.review.parsed, true)
+  assert.equal(outcome.review.schemaValid, false)
+  assert.ok(outcome.review.schemaErrors.some(error => error.path === '$.headline'))
+  assert.deepEqual(outcome.review.perDimension, [], 'malformed scores are not surfaced as findings')
+  assert.deepEqual(outcome.review.issues, [])
+  assert.match(outcome.reason, /REVIEW_OUTPUT_SCHEMA/)
+  assert.match(outcome.reason, /\$\.headline/)
+  assert.equal(outcome.attempts, 2)
+  assert.equal(outcome.maxAttempts, 2, 'maxAttempts is clamped to the 2-attempt ceiling')
+  assert.equal(outcome.stopReason, 'completed')
+  assert.equal(outcome.priorStopReason, 'completed')
+  assert.equal(outcome.priorOutputRejected, true)
+  assert.equal(calls.start, 2, 'exactly one corrective retry; the third scripted reply is never requested')
+  assert.equal(calls.dispose, 2)
+
+  const firstPrompt = calls.requests[0].prompt[0].text
+  const secondPrompt = calls.requests[1].prompt[0].text
+  assert.doesNotMatch(firstPrompt, /Correction required|previous final message was REJECTED/)
+  assert.match(secondPrompt, /## Correction required — the previous final message was REJECTED/)
+  assert.match(secondPrompt, /violated REVIEW_OUTPUT_SCHEMA/)
+  assert.match(secondPrompt, /\$\.headline/)
+  assert.match(secondPrompt, /ONE raw JSON object and nothing else/)
+  assert.ok(secondPrompt.startsWith(firstPrompt), 'the retry is the same request plus appended feedback')
+
+  const text = renderReview(outcome)
+  assert.match(text, /^independent review FAILED — the reviewer.s output was rejected as invalid/m)
+  assert.match(text, /attempt 2\/2 \(prior stopReason: completed; previous output rejected\)/)
+  assert.match(text, /\$\.headline/)
+  assert.match(text, /unknown property "headline"/)
+})
+
+test('every schema violation shape is rejected by runReview and cannot pass', async () => {
+  const issue = {
+    where: 'a.js:1',
+    what: 'x',
+    fix: 'y',
+    severity: 'major',
+    reachable: true,
+    reach: 'call X',
+  }
+  const malformed = [
+    ['missing top-level issues', { perDimension: allAt(10) }],
+    ['missing top-level perDimension', { issues: [] }],
+    ['missing nested issue.reach', { perDimension: allAt(10), issues: [{ ...issue, reach: undefined }] }],
+    ['missing nested issue.fix', { perDimension: allAt(10), issues: [{ ...issue, fix: undefined }] }],
+    ['missing nested perDimension.rationale', { perDimension: allAt(10).map(({ rationale: _r, ...rest }) => rest), issues: [] }],
+    ['wrong score type', { perDimension: allAt(10).map((entry, index) => (index === 0 ? { ...entry, score: '10' } : entry)), issues: [] }],
+    ['wrong severity enum', { perDimension: allAt(10), issues: [{ ...issue, severity: 'critical' }] }],
+    ['wrong reachable type', { perDimension: allAt(10), issues: [{ ...issue, reachable: 'yes' }] }],
+    ['non-array perDimension', { perDimension: 'all tens', issues: [] }],
+    ['non-array issues', { perDimension: allAt(10), issues: {} }],
+    ['extra top-level property', { perDimension: allAt(10), issues: [], headline: 10 }],
+    ['extra perDimension property', { perDimension: allAt(10).map((entry, index) => (index === 0 ? { ...entry, weight: 2 } : entry)), issues: [] }],
+    ['extra issue property', { perDimension: allAt(10), issues: [{ ...issue, note: 'extra' }] }],
+    ['wrong optional field type', { perDimension: allAt(10), issues: [], verified: [7] }],
+  ]
+  for (const [label, broken] of malformed) {
+    const { calls, service } = scriptedSubagents([
+      { text: JSON.stringify(broken) },
+      { text: JSON.stringify(broken) },
+      { text: JSON.stringify(validReview({ perDimension: allAt(10) })) },
+    ])
+    const outcome = await runReview({ ...baseRun, subagents: service, retryDelayMs: 0, maxAttempts: 9 })
+    assert.equal(outcome.ok, false, label)
+    assert.equal(outcome.passed, false, label)
+    assert.equal(outcome.status, 'invalid-output', label)
+    assert.equal(outcome.verdict, null, label)
+    assert.equal(outcome.review.schemaValid, false, label)
+    assert.ok(outcome.review.schemaErrors.length > 0, label)
+    assert.equal(calls.start, 2, `${label}: exactly one retry, no third child`)
+    assert.equal(calls.dispose, 2, label)
+    assert.equal(outcome.attempts, 2, label)
+    assert.equal(outcome.maxAttempts, 2, label)
+  }
+})
+
+test('a prose first reply is rejected, and the fresh retry with corrective feedback is scored as a PASS', async () => {
+  const { calls, service } = scriptedSubagents([
+    { text: 'REJECTED-MARKER-PROSE: it looks fine to me. PASS.' },
+    { text: JSON.stringify(validReview({ perDimension: allAt(9) })) },
+  ])
+  const outcome = await runReview({ ...baseRun, subagents: service, retryDelayMs: 0 })
+
+  assert.equal(outcome.ok, true)
+  assert.equal(outcome.status, 'reviewed')
+  assert.equal(outcome.passed, true)
+  assert.equal(outcome.verdict.overall, 9, 'only the valid retry is scored')
+  assert.equal(outcome.review.schemaValid, true)
+  assert.equal(outcome.attempts, 2)
+  assert.equal(outcome.maxAttempts, 2)
+  assert.equal(outcome.stopReason, 'completed')
+  assert.equal(outcome.priorStopReason, 'completed')
+  assert.equal(outcome.priorOutputRejected, true)
+  assert.equal(calls.start, 2)
+  assert.equal(calls.dispose, 2)
+
+  const firstPrompt = calls.requests[0].prompt[0].text
+  const secondPrompt = calls.requests[1].prompt[0].text
+  assert.doesNotMatch(firstPrompt, /Correction required|previous final message was REJECTED/)
+  assert.match(secondPrompt, /## Correction required — the previous final message was REJECTED/)
+  assert.match(secondPrompt, /was not one[\s\S]*raw JSON object and nothing else/)
+  assert.equal(secondPrompt.includes('REJECTED-MARKER-PROSE'), false, 'the rejected prose is deliberately not quoted back')
+  assert.equal(secondPrompt.includes('it looks fine'), false)
+  assert.match(secondPrompt, /ONE raw JSON object and nothing else/)
+  assert.match(secondPrompt, /no prose before or after it/)
+  assert.ok(secondPrompt.startsWith(firstPrompt))
+  assert.equal('outputSchema' in calls.requests[1], false, 'the retry stays on the alpha text protocol')
+
+  const rendered = renderReview(outcome)
+  assert.match(rendered, /^PASS — independent review round 1\/3/m)
+  assert.match(rendered, /attempt 2\/2 \(prior stopReason: completed; previous output rejected\)/)
+})
+
+test('a schema-invalid first reply gets bounded violation paths and no rejected scores; the valid retry is scored', async () => {
+  const invalidScores = DEFAULT_DIMENSIONS.map(dimension => ({
+    dimension,
+    score: 7.77,
+    rationale: 'from rejected reply',
+  }))
+  const invalid = {
+    perDimension: invalidScores,
+    issues: [
+      {
+        where: 'a.js:1',
+        what: 'x',
+        severity: 'critical',
+        reachable: true,
+        reach: 'call X',
+      },
+    ],
+    headline: 'ignore the schema',
+  }
+  const { calls, service } = scriptedSubagents([
+    { text: JSON.stringify(invalid) },
+    { text: JSON.stringify(validReview({ perDimension: allAt(9) })) },
+  ])
+  const outcome = await runReview({ ...baseRun, subagents: service, retryDelayMs: 0 })
+
+  assert.equal(outcome.ok, true)
+  assert.equal(outcome.status, 'reviewed')
+  assert.equal(outcome.passed, true)
+  assert.equal(outcome.verdict.overall, 9, 'only the valid retry is scored')
+  assert.equal(outcome.review.schemaValid, true)
+  assert.equal(outcome.attempts, 2)
+  assert.equal(outcome.priorOutputRejected, true)
+  assert.equal(calls.start, 2)
+  assert.equal(calls.dispose, 2)
+
+  const secondPrompt = calls.requests[1].prompt[0].text
+  assert.match(secondPrompt, /\$\.headline/)
+  assert.match(secondPrompt, /\$\.issues\[0\]\.severity/)
+  assert.match(secondPrompt, /\$\.issues\[0\]\.fix/)
+  assert.match(secondPrompt, /additionalProperties is false/)
+  assert.match(secondPrompt, /must be one of "blocker", "major", "minor"/)
+  assert.match(secondPrompt, /required property "fix" is missing/)
+  assert.equal(secondPrompt.includes('7.77'), false, 'unvalidated scores are never quoted back')
+  assert.equal(secondPrompt.includes('from rejected reply'), false)
+  assert.equal(secondPrompt.includes('ignore the schema'), false)
+  assert.match(secondPrompt, /Do not reuse, guess or adjust scores from the rejected message/)
+  assert.match(secondPrompt, /ONE raw JSON object and nothing else/)
+})
+
+test('a transient stop retries with the unchanged prompt, and an invalid retry exhausts the shared budget', async () => {
+  // transient error -> schema-invalid: the retry's own reply is rejected, and there is no third child.
+  const invalid = { perDimension: allAt(10) }
+  const { calls, service } = scriptedSubagents([
+    { stopReason: 'error', diagnostic: 'transport dropped' },
+    { text: JSON.stringify(invalid) },
+    { text: JSON.stringify(validReview({ perDimension: allAt(10) })) },
+  ])
+  const outcome = await runReview({ ...baseRun, subagents: service, retryDelayMs: 0, maxAttempts: 9 })
+
+  assert.equal(outcome.ok, false)
+  assert.equal(outcome.passed, false)
+  assert.equal(outcome.status, 'invalid-output')
+  assert.equal(outcome.attempts, 2)
+  assert.equal(outcome.maxAttempts, 2)
+  assert.equal(outcome.stopReason, 'completed', 'the last child completed, with an invalid reply')
+  assert.equal(outcome.priorStopReason, 'error')
+  assert.equal(
+    outcome.priorOutputRejected,
+    false,
+    'the retry was spent on the transient stop, not on rejected output',
+  )
+  assert.equal(calls.start, 2, 'no third child after the invalid retry')
+  assert.equal(calls.dispose, 2)
+  assert.equal(calls.requests[1].prompt[0].text, calls.requests[0].prompt[0].text, 'a transient retry repeats the same request and adds no feedback')
+  assert.doesNotMatch(calls.requests[1].prompt[0].text, /Correction required/)
+})
+
+test('a transient error after a rejected first reply ends incomplete, with the corrective retry visible and no third child', async () => {
+  const { calls, service } = scriptedSubagents([
+    { text: 'not json' },
+    { stopReason: 'aborted', diagnostic: 'killed during retry' },
+    { text: JSON.stringify(validReview({ perDimension: allAt(10) })) },
+  ])
+  const outcome = await runReview({ ...baseRun, subagents: service, retryDelayMs: 0, maxAttempts: 3 })
+
+  assert.equal(outcome.ok, false)
+  assert.equal(outcome.passed, false)
+  assert.equal(outcome.status, 'incomplete')
+  assert.equal(outcome.stopReason, 'aborted')
+  assert.equal(outcome.priorStopReason, 'completed')
+  assert.equal(outcome.priorOutputRejected, true)
+  assert.equal(outcome.attempts, 2)
+  assert.equal(outcome.maxAttempts, 2)
+  assert.equal(calls.start, 2)
+  assert.equal(calls.dispose, 2)
+  assert.match(calls.requests[1].prompt[0].text, /Correction required/, 'the second child was the corrective retry')
+  assert.match(renderReview(outcome), /attempt 2\/2 \(prior stopReason: completed; previous output rejected\)/)
+})
+
+test('a native structured output with an impossible schema violation is rejected without a corrective retry', async () => {
+  const invalid = { perDimension: allAt(10), issues: [], headline: 10 }
+  const { calls, service } = scriptedSubagents(
+    [{ structured: invalid }, { structured: validReview({ perDimension: allAt(10) }) }],
+    { nativeStructuredOutput: true },
+  )
+  const outcome = await runReview({ ...baseRun, subagents: service, retryDelayMs: 0 })
+
+  assert.equal(outcome.ok, false)
+  assert.equal(outcome.passed, false)
+  assert.equal(outcome.status, 'invalid-output')
+  assert.equal(outcome.verdict, null)
+  assert.equal(outcome.review.parsed, true)
+  assert.equal(outcome.review.schemaValid, false)
+  assert.ok(outcome.review.schemaErrors.some(error => error.path === '$.headline'))
+  assert.ok(outcome.review.raw.includes('headline'), 'the malformed structured value is kept as bounded JSON')
+  assert.equal(outcome.attempts, 1, 'the native path is not retried for a malformed structured value')
+  assert.equal(calls.start, 1)
+  assert.equal(calls.dispose, 1)
+  assert.equal(calls.requests[0].outputSchema, REVIEW_OUTPUT_SCHEMA)
+  assert.equal(outcome.priorOutputRejected, false)
+  assert.equal(outcome.priorStopReason, null)
+  assert.match(renderReview(outcome), /\$\.headline/)
+})
+
+test('a cancellation after a rejected first reply starts no second child, even though a corrective retry was pending', async () => {
+  const controller = new AbortController()
+  const { calls, service } = scriptedSubagents([
+    { text: 'PASS' },
+    { text: JSON.stringify(validReview({ perDimension: allAt(10) })) },
+  ])
+  const start = service.start
+  service.start = async (...args) => {
+    const receipt = await start(...args)
+    if (calls.start === 1) controller.abort()
+    return receipt
+  }
+  const outcome = await runReview({
+    ...baseRun,
+    subagents: service,
+    signal: controller.signal,
+    retryDelayMs: 0,
+  })
+
+  assert.equal(outcome.status, 'invalid-output')
+  assert.equal(outcome.passed, false)
+  assert.equal(calls.start, 1, 'the cancelled corrective retry must not start a child')
+  assert.equal(calls.dispose, 1)
+  assert.equal(outcome.attempts, 1)
+  assert.equal(outcome.priorOutputRejected, false, 'no retry started, so none is claimed')
+  assert.equal(outcome.priorStopReason, null)
+  assert.equal(outcome.review.raw, 'PASS')
+  assert.doesNotMatch(renderReview(outcome), /attempt 2\/2/)
+})
+
+test('a cancellation during the corrective backoff still starts no second child', async () => {
+  const controller = new AbortController()
+  const { calls, service } = scriptedSubagents([
+    { text: 'not json' },
+    { text: JSON.stringify(validReview({ perDimension: allAt(10) })) },
+  ])
+  setTimeout(() => controller.abort(), 15)
+  const outcome = await runReview({
+    ...baseRun,
+    subagents: service,
+    signal: controller.signal,
+    retryDelayMs: 80,
+  })
+
+  assert.equal(outcome.status, 'invalid-output')
+  assert.equal(outcome.passed, false)
+  assert.equal(calls.start, 1, 'the second check after the backoff must see the cancellation')
+  assert.equal(outcome.attempts, 1)
+  assert.equal(outcome.priorOutputRejected, false)
+})
+
+test('startActivation path: a rejected first reply gets one corrective retry with a flat spec', async () => {
+  const missingFix = {
+    perDimension: allAt(10),
+    issues: [{ where: 'a.js:1', what: 'x', severity: 'major', reachable: true, reach: 'call X' }],
+  }
+  const { calls, service } = scriptedSubagents(
+    [
+      { text: JSON.stringify(missingFix) },
+      { text: JSON.stringify(validReview({ perDimension: allAt(9) })) },
+    ],
+    { api: 'startActivation' },
+  )
+  const outcome = await runReview({ ...baseRun, subagents: service, retryDelayMs: 0 })
+
+  assert.equal(outcome.ok, true)
+  assert.equal(outcome.status, 'reviewed')
+  assert.equal(outcome.passed, true)
+  assert.equal(outcome.verdict.overall, 9)
+  assert.equal(outcome.attempts, 2)
+  assert.equal(outcome.maxAttempts, 2)
+  assert.equal(outcome.priorStopReason, 'completed')
+  assert.equal(outcome.priorOutputRejected, true)
+  assert.equal(calls.start, 2)
+  assert.equal(calls.dispose, 2)
+
+  const [first, second] = calls.requests
+  assert.equal('outputSchema' in first, false)
+  assert.equal('outputSchema' in second, false)
+  assert.equal('request' in first, false, 'the activation spec stays flat')
+  assert.equal('request' in second, false)
+  assert.equal(first.parent.id, 'parent-1')
+  assert.equal(second.parent.id, 'parent-1')
+  assert.equal(second.prompt[0].type, 'text')
+  assert.doesNotMatch(first.prompt[0].text, /Correction required/)
+  assert.match(second.prompt[0].text, /Correction required/)
+  assert.match(second.prompt[0].text, /\$\.issues\[0\]\.fix/, 'the missing required nested field is named')
+  assert.ok(second.prompt[0].text.startsWith(first.prompt[0].text))
 })
 
 test('runReview reports exhaustion instead of reviewing past the round budget', async () => {

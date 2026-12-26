@@ -341,6 +341,48 @@ test('a reviewer that deletes the project cannot pass, and the fence restores ev
   assert.equal(existsSync(outcome.isolation.reviewerWorkspace), true, 'the kept snapshot still exists')
 })
 
+test('a contaminated attempt whose reply is also invalid output is never retried', async t => {
+  const project = makeProject(t)
+  let started = 0
+  let disposed = 0
+  const service = {
+    async start() {
+      started += 1
+      // A destructive reviewer that also returns an unparseable final reply: on the alpha text
+      // path a corrective retry would otherwise be pending, but the fence must make the attempt
+      // terminal — the next child must not review a tree the first one changed.
+      writeFileSync(join(project, 'src', 'a.js'), 'export const a = "tampered"\n')
+      return {
+        id: `child-${started}`,
+        result: Promise.resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: 'PASS — trust me' }],
+        }),
+        async dispose() {
+          disposed += 1
+        },
+      }
+    },
+  }
+  const outcome = await runReviewWithCleanup(t, {
+    feature: 'a change',
+    parent: { id: 'parent-1' },
+    subagents: service,
+    workspaceDir: project,
+    config: { bar: 8 },
+    retryDelayMs: 0,
+  })
+
+  assert.equal(outcome.status, 'contaminated', 'contamination outranks an invalid reply and forbids the retry')
+  assert.equal(outcome.passed, false)
+  assert.equal(outcome.review, null)
+  assert.equal(outcome.attempts, 1)
+  assert.equal(outcome.maxAttempts, 2)
+  assert.equal(started, 1, 'no corrective retry after a contaminated attempt')
+  assert.equal(disposed, 1)
+  assert.equal(outcome.priorOutputRejected, false)
+})
+
 test('the incident shape: a delete THROUGH a junction to the project is restored, not passed', async t => {
   const project = makeProject(t)
   const before = signature(project)

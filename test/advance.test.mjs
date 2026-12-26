@@ -837,8 +837,8 @@ test('the reviewer findings survive the session in the evidence row and in statu
     // veto-dimension defects do), so this review passes AND carries findings — the case that
     // used to leave a completed feature looking spotless.
     const { reviewDef, reviewExec } = reviewRig(options, execFor(dir), 9, [
-      { where: 'a.js', what: 'A minor thing. The rest is prose.', fix: 'tidy it', severity: 'minor', dimension: 'legibility', reachable: true },
-      { where: 'a.js', what: 'An unreachable major.', fix: 'not worth it', severity: 'major', dimension: 'regressions', reachable: false },
+      { where: 'a.js', what: 'A minor thing. The rest is prose.', fix: 'tidy it', severity: 'minor', dimension: 'legibility', reachable: true, reach: 'read the persisted findings row' },
+      { where: 'a.js', what: 'An unreachable major.', fix: 'not worth it', severity: 'major', dimension: 'regressions', reachable: false, reach: 'a hand-written payload only' },
     ])
 
     writeFileSync(join(dir, 'a.js'), 'let x = 1\n', 'utf8')
@@ -1239,7 +1239,7 @@ test('a FAIL from the review leaves the feature open and counts the attempt', as
                     rationale: '',
                   })),
                   issues: [
-                    { where: 'a.js:1', what: 'wrong', fix: 'fix it', severity: 'blocker' },
+                    { where: 'a.js:1', what: 'wrong', fix: 'fix it', severity: 'blocker', reachable: true, reach: 'call the helper with the failing input' },
                   ],
                 }),
               },
