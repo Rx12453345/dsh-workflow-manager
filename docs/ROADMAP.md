@@ -156,7 +156,7 @@ still only source-level for the **new** controls is the nine-item B5.4 walkthrou
 **lost-update** re-test — change approval strength and then risk threshold within one round-trip,
 refresh, and confirm both are the new values (NEXT-STEPS.md:2117–2143).
 
-### Structured-output contracts — dual-path status (2026-12-26, updated for 0.5.3)
+### Structured-output contracts — dual-path status (2026-12-26, updated for 0.5.4)
 The host contract differs between the two supported DSH lines, and 0.5.1+ selects its path per
 review from `subagents.getProvider(provider)?.capabilities?.outputSchema` — there is no DSH
 version-string check.
@@ -189,15 +189,28 @@ version-string check.
   DSH 0.4.0-alpha.2 host and restarted — a real post-restart `workflow_review` that passed with
   overall **9.14**, parsed from the reviewer's final text. **What is not verified:** the stable
   0.3.0-rc.5 line, which was not installed or live-tested.
-- **Workdir prompt mitigation (0.5.2, prompt only — not an approval-policy change).** For the
-  disposable copied workspace the reviewer prompt now warns against passing the copy path as a
-  shell tool's `workdir`/`cwd` parameter (the copy is outside the session project and the
-  approval layer may refuse the call), and suggests `Set-Location -LiteralPath '<copy>'` /
-  `cd '<copy>'` inside the command or explicit paths inside the copy. The underlying llm-only
-  approval behavior, classification and exemptions are untouched; an approval refusal remains
-  possible and a formal workdir handling fix is deliberately deferred to a later work unit.
-  Verified by unit tests only; not a live claim.
-- **Cleanup/startup hardening (0.5.3, in source; not yet deployed or live-tested).** Confirmed
+- **Workdir handling (0.5.4, formal fix; supersedes the 0.5.2/0.5.3 prompt-only mitigation).** The
+  0.5.2/0.5.3 prompt asked the reviewer not to pass the copy as a shell `workdir`; that was never an
+  approval-policy change, and live 0.5.3 reviewers still refused temp-copy scripts with this
+  plugin's `WorkflowApprovalDeniedError` (the llm-only reviewer, not a host shell guard). Inspected
+  alpha.2 `dsh-tool-pwsh`/sandbox packages accept a temp `workdir`; the refusal came from the
+  plugin's own gate. 0.5.4 adds a live, per-review, child-bound approval scope for the exact
+  registered snapshot `work` copy (`lib/review-scope.js`), validates its realpath on every lookup,
+  canonicalizes containment so aliased temp-root spellings still match, reserves a fresh `childId`
+  on `startActivation` only for providers advertising `continuable: true` (other providers bind
+  from the receipt; the legacy `start` contract binds its returned run id), releases
+  on completion/failure/cancel/retry/unwind, keeps the real project's gate configuration
+  authoritative (canonicalizing the monotonic/opt-in memory key by native realpath so an aliased
+  parent and its reviewer child share gate history), keeps shells medium and the
+  exfiltration/high-risk guards unchanged, and removes
+  the prompt-only workaround. `%TEMP%`, the `dsh-review-*` prefix, the snapshot root's
+  marker/canary, sibling snapshots and escapes are never whitelisted. The host sandbox root and
+  default tool cwd are unchanged; real-project protection remains the snapshot/fence/restore
+  transaction. **What is verified for 0.5.4:** repository unit tests, the covering mutation
+  harnesses and independent review; 0.5.4 is not yet deployed or live-tested, and a host/provider
+  without a returned child identity falls back to the previous outside-project classification
+  (fail-closed) rather than widening anything. Stable RC.5 remains not installed or live-tested.
+- **Cleanup/startup hardening (0.5.3, deployed and live-verified on alpha.2).** Confirmed
   root cause on Windows: while a child/grandchild process has its CURRENT WORKING DIRECTORY
   inside a reviewer snapshot copy, `fs.rmSync` returns `EPERM` for the directory remove
   (open file handles, read-only files and large size did NOT reproduce it), and `rmSync`'s
@@ -215,8 +228,11 @@ version-string check.
   failing path in the bounded pending `lastReason`/status/log.
   **What is verified for 0.5.3:** repository unit tests (including the round-1 regression
   tests), the real win32 child-cwd regression, the smoke test, and the covering mutation
-  harnesses (isolation now includes mutants I12–I20 for the new logic); 0.5.3 is **not yet
-  synced, restarted, or live-verified**. Also observed on the deployed 0.5.2: excluding `.tmp`
+  harnesses (isolation now includes mutants I12–I20 for the new logic). 0.5.3 was then deployed
+  to the running alpha.2 host and live-verified after a restart: the status banner reports
+  **v0.5.3**, the process started with main **21:10:24** and helper **21:10:30** (~6 s), and the
+  two pending ~11 MB review snapshots left by the old cleanup were removed automatically after
+  restart; the pending list became empty. Also observed on the deployed 0.5.2: excluding `.tmp`
   via the project's
   `review.snapshot.exclude` reduced each reviewer snapshot from 213 MB to ~11 MB and restored the
   observed fast startup (main 19:45:20 → helper 19:45:25 on 2026-12-26); that is user
@@ -225,7 +241,7 @@ version-string check.
   `outputSchema` and returns `result.structured`. The original native path is retained, chosen
   only when the provider advertises the capability, and pinned by stable-shaped unit tests
   against the published provider contract. It was **not installed or live-tested** for 0.5.1,
-  0.5.2 or 0.5.3.
+  0.5.2, 0.5.3 or 0.5.4.
 
 Related, verified limitation: the model-facing `subagent` tool does **not** accept `outputSchema`
 at all, which is one concrete reason `workflow_review` exists rather than a prompt asking reviewers

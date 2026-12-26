@@ -52,6 +52,7 @@ import { rm as rmAsync } from 'node:fs/promises'
 
 import { DEFAULT_DIMENSIONS, renderIsolation, runReview } from '../lib/review.js'
 import { applyCore } from '../lib/index.js'
+import { activeReviewScopeCount, findReviewScopeForExec } from '../lib/review-scope.js'
 import {
   CLEANUP_ATTEMPT_CAP,
   SNAPSHOT_CANARY_NAME,
@@ -3187,4 +3188,370 @@ test('unload stops a janitor started after the startup controller has already fi
     'a remount can start a fresh controller after unload',
   )
   stopCleanupRetry()
+})
+
+// ---------------------------------------------------------------------------
+// 0.5.4: the approval scope bound to the reviewer child
+// ---------------------------------------------------------------------------
+
+/**
+ * Run one isolated review whose reviewer child is held open until the test settles it.
+ *
+ * The receipt shape is the one current hosts return: `startActivation` carries the reserved
+ * `childId`; the legacy `start` handle carries its `id`. Both must resolve to the same binding.
+ */
+function controlledReview(t, api, parentSessionId, settings = {}) {
+  const { native = false, continuable = true } = settings
+  const project = makeProject(t)
+  const started = { resolve: null }
+  const startedPromise = new Promise(resolve => {
+    started.resolve = resolve
+  })
+  const finished = { resolve: null }
+  const result = new Promise(resolve => {
+    finished.resolve = resolve
+  })
+  const calls = { start: 0, disposed: 0, spec: null, request: null }
+  const service = {
+    getProvider: name => ({
+      id: name,
+      continuable,
+      capabilities: native ? { outputSchema: true } : {},
+    }),
+    ...(api === 'startActivation'
+      ? {
+          async startActivation(spec) {
+            calls.start += 1
+            calls.spec = spec
+            started.resolve()
+            // The alpha.2 host enforces this: a reserved child id needs a local/continuable
+            // provider, and throws UNSUPPORTED_CAPABILITY otherwise.
+            if (!continuable && 'childId' in spec) {
+              throw new Error('UNSUPPORTED_CAPABILITY: reserved child ids require a local backend')
+            }
+            return {
+              childId: continuable ? (spec.childId ?? 'activation-child-without-reservation') : 'external-child-1',
+              messageId: 'message-1',
+              result,
+              async dispose() {
+                calls.disposed += 1
+              },
+            }
+          },
+        }
+      : {
+          async start(_provider, request) {
+            calls.start += 1
+            calls.request = request
+            started.resolve()
+            return {
+              id: 'legacy-child-1',
+              result,
+              async dispose() {
+                calls.disposed += 1
+              },
+            }
+          },
+        }),
+  }
+  const parent = {
+    id: 'parent-1',
+    session: { header: { id: parentSessionId, cwd: project } },
+  }
+  const options = {
+    feature: 'scope lifecycle',
+    parent,
+    subagents: service,
+    workspaceDir: project,
+    config: { bar: 8, independent: true },
+    retryDelayMs: 0,
+    maxAttempts: 1,
+  }
+  return {
+    project,
+    calls,
+    options,
+    started: startedPromise,
+    finish(stopReason = 'completed') {
+      finished.resolve({
+        stopReason,
+        output: native
+          ? []
+          : stopReason === 'completed'
+            ? [{ type: 'text', text: JSON.stringify(perfectReview()) }]
+            : [],
+        ...(native && stopReason === 'completed' ? { structured: perfectReview() } : {}),
+        ...(stopReason === 'error' ? { diagnostic: 'boom' } : {}),
+      })
+    },
+    run: () => runReviewWithCleanup(t, options),
+  }
+}
+
+/** The pending-call shape the approval gate would see for this controlled child. */
+function childExecFor(project, parentSessionId, childId) {
+  return {
+    agent: {
+      session: {
+        header: {
+          id: childId,
+          parentSession: parentSessionId,
+          origin: 'subagent',
+          cwd: project,
+        },
+      },
+    },
+  }
+}
+
+test('runReview binds the approval scope to the started reviewer child and releases it on completion', async t => {
+  for (const api of ['startActivation', 'start']) {
+    const parentSessionId = `parent-success-${api}`
+    const review = controlledReview(t, api, parentSessionId)
+    const scopesBefore = activeReviewScopeCount()
+    const promise = review.run()
+    await review.started
+    let childId
+    let childExec
+    let live
+    try {
+      // Let the start call return so the legacy path has a handle to bind.
+      await new Promise(resolve => setTimeout(resolve, 0))
+      childId = api === 'startActivation' ? review.calls.spec.childId : 'legacy-child-1'
+      assert.equal(typeof childId, 'string', `${api}: the reviewer child has an identity`)
+      childExec = childExecFor(review.project, parentSessionId, childId)
+      live = findReviewScopeForExec(childExec)
+      assert.ok(live, `${api}: the review copy is a live scope while the child runs`)
+      assert.equal(live.parentSessionId, parentSessionId)
+      assert.equal(live.childSessionId, childId)
+
+      // A sibling still cannot use this review's scope.
+      assert.equal(
+        findReviewScopeForExec(childExecFor(review.project, parentSessionId, `${childId}-sibling`)),
+        null,
+        `${api}: a sibling child is not authorised`,
+      )
+      if (api === 'startActivation') {
+        // Reserve-before-start removed the approval race on the current contract, and the fix does
+        // not pass a different host cwd: the session's working directory and sandbox root stay put.
+        assert.equal(review.calls.spec.childId, childId)
+        assert.equal(review.calls.spec.cwd, undefined)
+      } else {
+        assert.equal(review.calls.request.cwd, undefined)
+        assert.equal('childId' in review.calls.request, false)
+      }
+    } finally {
+      // A failed assertion above must still settle the review, or its 30-minute start/result timer
+      // would keep a failing test process alive (and slow a mutation run by half an hour).
+      review.finish('completed')
+    }
+    const outcome = await promise
+    // COUNT BEFORE ANY LOOKUP: `findReviewScopeForExec` deactivates a scope whose snapshot is
+    // gone, so a leaked entry must be seen here to prove `finally` really released it.
+    assert.equal(activeReviewScopeCount(), scopesBefore, `${api}: the scope entry is released`)
+    assert.equal(outcome.ok, true, `${api}: the controlled child completes`)
+    assert.equal(live.workDir, outcome.isolation.reviewerWorkspace)
+    assert.equal(findReviewScopeForExec(childExec), null, `${api}: the scope is released`)
+    assert.equal(review.calls.disposed, 1)
+  }
+})
+
+test('a failed or cancelled reviewer child never leaves its approval scope behind', async t => {
+  for (const [api, stopReason] of [
+    ['startActivation', 'error'],
+    ['start', 'aborted'],
+  ]) {
+    const parentSessionId = `parent-${stopReason}-${api}`
+    const review = controlledReview(t, api, parentSessionId)
+    const controller = new AbortController()
+    review.options.signal = controller.signal
+    const scopesBefore = activeReviewScopeCount()
+    const promise = review.run()
+    await review.started
+    let childExec
+    try {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      const childId = api === 'startActivation' ? review.calls.spec.childId : 'legacy-child-1'
+      childExec = childExecFor(review.project, parentSessionId, childId)
+      assert.ok(findReviewScopeForExec(childExec), `${api}: scope is live before the outcome`)
+      if (stopReason === 'aborted') controller.abort()
+    } finally {
+      review.finish(stopReason)
+    }
+    const outcome = await promise
+    assert.equal(activeReviewScopeCount(), scopesBefore, `${api}: no scope entry survives ${stopReason}`)
+    assert.notEqual(outcome.status, 'reviewed', `${api}: a failed/cancelled child is not a verdict`)
+    assert.equal(findReviewScopeForExec(childExec), null, `${api}: no scope survives ${stopReason}`)
+    assert.equal(review.calls.disposed, 1)
+  }
+})
+
+test('runReview without an isolated copy registers no review scope', async t => {
+  const parentSessionId = 'parent-no-isolation'
+  const review = controlledReview(t, 'startActivation', parentSessionId)
+  delete review.options.workspaceDir
+  const scopesBefore = activeReviewScopeCount()
+  const promise = review.run()
+  await review.started
+  try {
+    const childId = review.calls.spec.childId ?? 'activation-child-without-reservation'
+    const childExec = childExecFor(review.project, parentSessionId, childId)
+    assert.equal(findReviewScopeForExec(childExec), null, 'a non-isolated review grants no snapshot scope')
+  } finally {
+    review.finish('completed')
+  }
+  const outcome = await promise
+  assert.equal(activeReviewScopeCount(), scopesBefore, 'a non-isolated review registers no scope entry')
+  assert.equal(outcome.ok, true)
+  assert.equal(outcome.isolation, undefined)
+})
+
+test('a retried activation reviewer gets a fresh reserved childId and the scope ends with it', async t => {
+  const project = makeProject(t)
+  const parentSessionId = 'parent-retry-scope'
+  const specs = []
+  const service = {
+    getProvider: () => ({ id: 'spawn', continuable: true, capabilities: {} }),
+    async startActivation(spec) {
+      specs.push(spec)
+      const first = specs.length === 1
+      return {
+        childId: spec.childId,
+        messageId: `message-${specs.length}`,
+        result: Promise.resolve(
+          first
+            ? { stopReason: 'error', output: [], diagnostic: 'boom' }
+            : {
+                stopReason: 'completed',
+                output: [{ type: 'text', text: JSON.stringify(perfectReview()) }],
+              },
+        ),
+        async dispose() {},
+      }
+    },
+  }
+  const scopesBefore = activeReviewScopeCount()
+  const outcome = await runReviewWithCleanup(t, {
+    feature: 'scope retry',
+    parent: { id: 'parent-1', session: { header: { id: parentSessionId, cwd: project } } },
+    subagents: service,
+    workspaceDir: project,
+    config: { bar: 8, independent: true },
+    retryDelayMs: 0,
+  })
+  assert.equal(specs.length, 2, 'a transient failure spends the bounded retry')
+  assert.equal(typeof specs[0].childId, 'string')
+  assert.equal(typeof specs[1].childId, 'string')
+  assert.notEqual(specs[0].childId, specs[1].childId, 'the retry must not reuse the disposed child id')
+  assert.equal(outcome.ok, true)
+  assert.equal(activeReviewScopeCount(), scopesBefore, 'the per-attempt scope entry ends with the review')
+  for (const spec of specs) {
+    assert.equal(
+      findReviewScopeForExec(childExecFor(project, parentSessionId, spec.childId)),
+      null,
+      'no per-attempt scope survives the review',
+    )
+  }
+})
+
+test('the scope lifecycle is the same on the native structured-output path', async t => {
+  for (const api of ['startActivation', 'start']) {
+    const parentSessionId = `parent-native-${api}`
+    const review = controlledReview(t, api, parentSessionId, { native: true })
+    const scopesBefore = activeReviewScopeCount()
+    const promise = review.run()
+    await review.started
+    let childExec
+    try {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      const childId = api === 'startActivation' ? review.calls.spec.childId : 'legacy-child-1'
+      childExec = childExecFor(review.project, parentSessionId, childId)
+      assert.ok(findReviewScopeForExec(childExec), `${api}: the scope is live on the native path`)
+    } finally {
+      review.finish('completed')
+    }
+    const outcome = await promise
+    assert.equal(activeReviewScopeCount(), scopesBefore, `${api}: the native path releases the scope entry`)
+    assert.equal(outcome.ok, true, `${api}: structured verdict is read on the native path`)
+    assert.equal(findReviewScopeForExec(childExec), null, `${api}: the native path releases the scope`)
+    assert.equal(review.calls.disposed, 1)
+  }
+})
+
+test('startActivation reserves and binds the reviewer childId before the host resolves the start', async t => {
+  const project = makeProject(t)
+  const parentSessionId = 'parent-prebind'
+  const specs = []
+  let releaseReceipt
+  const receiptGate = new Promise(resolve => {
+    releaseReceipt = resolve
+  })
+  const service = {
+    getProvider: () => ({ id: 'spawn', continuable: true, capabilities: {} }),
+    async startActivation(spec) {
+      specs.push(spec)
+      return receiptGate
+    },
+  }
+  const scopesBefore = activeReviewScopeCount()
+  const promise = runReviewWithCleanup(t, {
+    feature: 'prebind',
+    parent: { id: 'parent-1', session: { header: { id: parentSessionId, cwd: project } } },
+    subagents: service,
+    workspaceDir: project,
+    config: { bar: 8, independent: true },
+    retryDelayMs: 0,
+  })
+  let childId
+  let childExec
+  try {
+    for (let i = 0; i < 1000 && specs.length === 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    assert.equal(specs.length, 1, 'the review reached startActivation')
+    childId = specs[0].childId
+    assert.equal(typeof childId, 'string')
+    childExec = childExecFor(project, parentSessionId, childId)
+    // THE RECEIPT HAS NOT RESOLVED YET. The only reason this lookup succeeds is the reservation
+    // made before startActivation was called; the post-start bind in runReview has not run.
+    assert.ok(findReviewScopeForExec(childExec), 'the reserved child is bound before the start resolves')
+  } finally {
+    // ALWAYS RELEASE THE RECEIPT, even after a failed assertion: leaving startActivation pending
+    // would keep the review's 30-minute budget timer alive and stall a failing test process.
+    releaseReceipt({
+      childId: typeof childId === 'string' && childId !== '' ? childId : 'fallback-child',
+      messageId: 'message-1',
+      result: Promise.resolve({
+        stopReason: 'completed',
+        output: [{ type: 'text', text: JSON.stringify(perfectReview()) }],
+      }),
+      async dispose() {},
+    })
+  }
+  const outcome = await promise
+  assert.equal(activeReviewScopeCount(), scopesBefore, 'the pre-bound scope entry is released')
+  assert.equal(outcome.ok, true)
+  assert.equal(findReviewScopeForExec(childExec), null)
+})
+
+test('a non-continuable activation provider is not asked to reserve a childId and still binds from its receipt', async t => {
+  const parentSessionId = 'parent-external'
+  const review = controlledReview(t, 'startActivation', parentSessionId, { continuable: false })
+  const scopesBefore = activeReviewScopeCount()
+  const promise = review.run()
+  await review.started
+  let childExec
+  try {
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal('childId' in review.calls.spec, false, 'a non-continuable provider must not receive a reserved childId')
+    childExec = childExecFor(review.project, parentSessionId, 'external-child-1')
+    assert.ok(findReviewScopeForExec(childExec), 'the scope binds from the returned activation receipt')
+  } finally {
+    review.finish('completed')
+  }
+  const outcome = await promise
+  assert.equal(activeReviewScopeCount(), scopesBefore, 'the external provider review releases its scope')
+  assert.equal(outcome.ok, true, 'the review started and completed without a reserved childId')
+  assert.equal(findReviewScopeForExec(childExec), null)
+  assert.equal(review.calls.disposed, 1)
 })

@@ -995,8 +995,8 @@ test('the stable prompt does not ask for raw-JSON final text', () => {
   assert.equal(stable, buildReviewPrompt({ feature: 'x', nativeStructuredOutput: true }))
 })
 
-test('the sandboxed prompt warns against a shell workdir/cwd at the copy, without claiming an approval-policy change', () => {
-  const copy = 'C:/Users/example/AppData/Local/Temp/dsh-review-abc123'
+test('the sandboxed prompt allows the copy as a shell workdir and describes the live scoped registration', () => {
+  const copy = 'C:/Users/example/AppData/Local/Temp/dsh-review-abc123/work'
   // The guidance applies whenever the reviewer works on the disposable copy — on the alpha
   // text path AND on the native stable path (which still gets no raw-JSON contract).
   for (const nativeStructuredOutput of [false, true]) {
@@ -1006,14 +1006,13 @@ test('the sandboxed prompt warns against a shell workdir/cwd at the copy, withou
       workspaceDir: copy,
       nativeStructuredOutput,
     })
-    assert.match(prompt, /do NOT pass the copy path as the shell tool/)
+    assert.doesNotMatch(prompt, /do NOT pass the copy path as the shell tool/)
+    assert.match(prompt, /you may pass the copy path as the shell tool/)
     assert.match(prompt, /`workdir`\/`cwd` parameter/)
-    assert.match(prompt, /outside the session project/)
-    assert.match(prompt, /approval layer may refuse/)
-    assert.ok(prompt.includes(`Set-Location -LiteralPath '${copy}'`), 'PowerShell in-command cd example')
-    assert.ok(prompt.includes(`cd '${copy}'`), 'POSIX in-command cd example')
-    assert.match(prompt, /explicit paths inside the copy/)
-    assert.match(prompt, /does not change the approval policy/)
+    assert.match(prompt, /while this review is running, the plugin registers that disposable copy/)
+    assert.match(prompt, /reviewer child\u2019s project-local workspace for the approval gate/)
+    assert.match(prompt, /Approval can still\s+refuse a call that is risky or names paths outside the copy/)
+    assert.match(prompt, /approval policy itself is unchanged/)
     assert.doesNotMatch(prompt, /approval (?:policy|layer)[^.]*\b(?:relaxed|bypassed|disabled|widened)\b/i)
     // The existing no-links / no-writes-outside rules are kept, not replaced.
     assert.match(prompt, /Do not create a directory junction, symbolic link, hardlink/)
@@ -1024,28 +1023,18 @@ test('the sandboxed prompt warns against a shell workdir/cwd at the copy, withou
     }
   }
 
-  // A copy path containing an apostrophe must still yield valid suggested commands: PowerShell
-  // doubles the quote, a POSIX shell closes/escapes/reopens it. The raw unescaped form must not
-  // appear inside either example.
-  const quotedCopy = "C:/Users/O'Brien/AppData/Local/Temp/dsh-review-abc123"
+  // The old prompt-only workaround (in-command cd examples) is gone; no shell quoting is needed
+  // for the copy because the supported workdir is the copy path itself.
+  const quotedCopy = "C:/Users/O'Brien/AppData/Local/Temp/dsh-review-abc123/work"
   const quotedPrompt = buildReviewPrompt({
     feature: 'x',
     sandboxed: true,
     workspaceDir: quotedCopy,
     nativeStructuredOutput: false,
   })
-  assert.ok(
-    quotedPrompt.includes(
-      "Set-Location -LiteralPath 'C:/Users/O''Brien/AppData/Local/Temp/dsh-review-abc123'",
-    ),
-    'PowerShell example escapes the apostrophe by doubling it',
-  )
-  assert.ok(
-    quotedPrompt.includes("cd 'C:/Users/O'\\''Brien/AppData/Local/Temp/dsh-review-abc123'"),
-    'POSIX example closes the quote, escapes the apostrophe and reopens it',
-  )
-  assert.equal(quotedPrompt.includes("LiteralPath 'C:/Users/O'Brien/"), false)
-  assert.equal(quotedPrompt.includes("cd 'C:/Users/O'Brien/"), false)
+  assert.equal(quotedPrompt.includes('Set-Location -LiteralPath'), false)
+  assert.equal(quotedPrompt.includes("cd '"), false)
+  assert.ok(quotedPrompt.includes(quotedCopy), 'the actual copy path is still shown to the reviewer')
 })
 
 test('the unsandboxed prompt has no workdir guidance for a disposable copy', () => {

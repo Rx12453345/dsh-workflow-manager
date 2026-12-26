@@ -203,6 +203,45 @@ const MUTANTS = [
     replace: `            })`,
     expect: /cancel|promptly|wait|leftover/i,
   },
+  {
+    id: 'I21',
+    what: 'an activation reviewer child is not bound to its review scope before startActivation is called, reopening the approval race on the activation contract',
+    file: 'lib/review.js',
+    find: `          plannedReviewChildId = randomUUID()
+          reviewScope.bind(plannedReviewChildId)`,
+    replace: `          plannedReviewChildId = randomUUID()
+          if (false) reviewScope.bind(plannedReviewChildId)`,
+    expect: /reserved child|bound before|startActivation/i,
+  },
+  {
+    id: 'I22',
+    what: 'the review scope is not released when the review ends, so a finished or cancelled review keeps an allowed work root alive',
+    file: 'lib/review.js',
+    find: `    if (reviewScope !== null) {
+      reviewScope.release()
+      reviewScope = null
+    }`,
+    replace: `    if (reviewScope !== null) {
+      reviewScope = null
+    }`,
+    expect: /released|survives|scope/i,
+  },
+  {
+    id: 'I23',
+    what: 'the legacy start contract never binds the started run id to the review scope, so its reviewer checks are still treated as outside the project',
+    file: 'lib/review.js',
+    find: `        if (reviewScope !== null) reviewScope.bind(run?.childId ?? run?.id)`,
+    replace: `        if (false) reviewScope.bind(run?.childId ?? run?.id)`,
+    expect: /legacy|scope is live|start/i,
+  },
+  {
+    id: 'I24',
+    what: 'activation reserves a childId even when the selected provider does not advertise continuable, so a non-continuable/external backend rejects the review start',
+    file: 'lib/review.js',
+    find: `    canReserveChildId = descriptor?.continuable === true`,
+    replace: `    canReserveChildId = true`,
+    expect: /non-continuable|reserved childId|UNSUPPORTED_CAPABILITY/i,
+  },
 ]
 
 function run() {

@@ -81,7 +81,7 @@ passed with overall 9.14, parsed from the reviewer's final text. Stable DSH 0.3.
 still **not installed or live-tested** (published provider contract and stable-shaped unit
 tests only).
 
-**Round 1 hardening (0.5.2, source + unit/smoke tests only — not yet live-verified).** On the
+**Round 1 hardening (0.5.2, later deployed and live-verified on alpha.2).** On the
 alpha text path the parsed raw reviewer object is now validated against
 `REVIEW_OUTPUT_SCHEMA` before normalisation and fails closed: an unknown property, a missing
 required top-level or nested field, a wrong type, a non-finite number or an invalid
@@ -92,15 +92,42 @@ feedback (rejection, bounded violation paths, raw-JSON-only restatement); no rej
 are reused, contamination or cancellation never retries, and there is no third child. The
 final invalid outcome is `status: 'invalid-output'` with the raw reply and violations kept
 (bounded). The native stable path's normal behavior is unchanged.
+0.5.2 was deployed to the running DSH 0.4.0-alpha.2 host and live-verified after a restart: a real
+`workflow_review` passed with overall **9.14**, parsed from the reviewer's final text. The later
+0.5.3 snapshot-cleanup fix was also deployed and live-verified: the running banner reports
+**v0.5.3**; the process started with main **21:10:24** and helper **21:10:30** (~6 s); the two
+pending ~11 MB reviewer snapshots left by the old cleanup were removed automatically after the
+restart and the pending list became empty. Stable DSH 0.3.0-rc.5 remains **not installed or
+live-tested**.
 
-**Workdir guidance in the prompt is mitigation only, not an approval-policy fix.** When the
-reviewer works on the disposable copy, the prompt now warns it not to pass the copy path as a
-shell tool's `workdir`/`cwd` parameter (the copy is outside the session project and the
-llm-only approval layer may refuse the call), and suggests `Set-Location -LiteralPath '<copy>'`
-on PowerShell, `cd '<copy>'` on a POSIX shell inside the command, or explicit paths inside
-the copy. `lib/approval.js`, the gate, classification and exemptions are untouched: an
-approval refusal for a path outside the session project remains possible, and a formal
-workdir handling fix is deferred to a later work unit.
+**Workdir handling: the 0.5.2/0.5.3 prompt mitigation was not an approval fix; 0.5.4 adds the
+formal scoped mechanism.** Live 0.5.3 reviewers still reported refusals for project scripts given
+the temp copy as `workdir`. The refusals came from THIS PLUGIN's approval gate — session logs show
+`WorkflowApprovalDeniedError` and the llm-only semantic reviewer's reason ("unverified script ...
+from a temporary directory"); alpha.2's `dsh-tool-pwsh` and sandbox packages accept a temp
+`workdir`, and no host-side guard produced the message. The deterministic classifier also flagged
+that `workdir` as outside the project, then `pwsh` reached the semantic reviewer as a shell call.
+0.5.4 removes the prompt-only workaround and registers a **live, per-review, child-bound** approval
+scope for the exact snapshot `work` copy (`lib/review-scope.js`). The binding is made to the child
+the host started (`childId` reserved on `startActivation` only for providers advertising
+`continuable: true`; otherwise bound from the activation receipt, and the legacy `start` run id
+when that contract is selected), is validated against the copy's native realpath on every lookup,
+and is released on completion,
+failure, cancellation, retry and unwind. Only that copy is added as an allowed work root; `%TEMP%`,
+the `dsh-review-*` prefix, the snapshot root's marker/canary, sibling/other active snapshots, the
+real project and `..`/junction escapes are not. Containment canonicalizes the candidate's deepest
+existing ancestor and compares native realpaths (case-insensitively on Windows), so the prompt's
+aliased spelling (`/var` vs `/private/var`, 8.3/case names) is accepted without widening the root.
+The reviewer child's gate configuration is still
+read from the real project, so editing or deleting the copy's `.dsh/workflow.yml` cannot weaken
+it. The monotonic/opt-in memory key is canonicalized by native realpath (fallback `resolve`,
+lowercased on win32), so a parent session opened through an alias and its bound reviewer child
+share one key and one gate history. Shell calls remain medium and reviewer-gated, and the exfiltration/high-risk guards are
+unchanged. This is plugin-side only: the host sandbox root/default tool cwd are unchanged and the
+real project remains protected by the snapshot/fence/restore transaction. A host/provider that
+returns no child identity yields no scope and falls back to the previous outside-project
+classification. Verified by unit tests, covering mutation harnesses and independent review;
+0.5.4 is not yet deployed or live-tested in this release commit.
 
 **A start failure keeps four REAL frames.** The detail appended `error.stack.split('\n').slice(0, 4)`,
 and an Error's stack begins with its `"<Name>: <message>"` header — so one of the four slots

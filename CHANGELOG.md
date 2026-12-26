@@ -3,7 +3,7 @@
 All notable changes to this project are documented here.
 Entries are grouped by the date the work landed; the version line is the one recorded in `package.json`.
 
-Version recorded in `package.json`: **0.5.3**.
+Version recorded in `package.json`: **0.5.4**.
 
 `0.3.0` is the **recovered checkout**: the tree rebuilt from the session logs (see
 [`docs/RECOVERY.md`](docs/RECOVERY.md)) plus the P3 changes. It was **deployed as 0.3.0 on
@@ -19,6 +19,100 @@ Deployment is not uniform: a `file:` dependency is a **copy, not a symlink**, so
 live until it has been synced and DSH restarted.
 
 ---
+
+## [0.5.4] — 2026-12-26
+
+### Fixed — reviewer checks can use their disposable snapshot as a shell `workdir`, under a live child-bound approval scope
+
+- **Root cause: this plugin's approval layer, not a DSH host shell guard.** Live 0.5.3 session logs
+  show the reviewer's refused temp-copy script commands returning
+  `WorkflowApprovalDeniedError` (`WORKFLOW_APPROVAL_DENIED`) with the llm-only semantic reviewer's
+  reason ("unverified script ... from a temporary directory outside the project"). The
+  deterministic classifier also flagged a `workdir` outside the session project, and a `pwsh`
+  call then reached the approval reviewer as a medium shell transport; the reviewer saw only
+  `cwd` = the real project and denied the copy. Read-only inspection of the installed
+  DSH 0.4.0-alpha.2 `dsh-tool-pwsh` / `dsh-pwsh-local` / `dsh-sandbox-policy` code found no
+  temp-workdir refusal: the tool passes `workdir` to the shell, and the sandbox policy derives
+  its workspace root from the session directory. No host version is hardcoded.
+- **Formal fix: a live, per-review, child-bound scope (`lib/review-scope.js`).** Registering the
+  snapshot copy grants nothing until the entry is bound to the reviewer child the host actually
+  started. On `startActivation`, only when the selected provider advertises `continuable: true`
+  (the alpha.2 host rejects a reserved id for a non-local/non-continuable backend), the plugin
+  reserves a fresh `childId` per attempt (the published optional spec field) and binds before
+  calling start; non-continuable/external providers receive no reserved id and bind from the
+  activation receipt's returned `childId` after start. On the legacy `start` contract it binds
+  from the returned run handle's `id` (or `childId`). `runReview` releases the entry in its
+  `finally` block on completion, start failure, cancellation, retry and unwind. A lookup requires
+  a subagent session with the exact bound child id, the exact parent session that started the
+  review, and a snapshot copy whose native realpath is still the registered plain directory; any
+  mismatch, replacement (including a junction), missing path or throw returns no scope. Scope
+  containment canonicalizes the candidate's deepest existing ancestor through the native realpath
+  and compares it with the canonical copy (case-insensitively on Windows), so the prompt's own copy
+  spelling is accepted across `/var` vs `/private/var` and Windows 8.3/case aliases; the approval
+  reviewer's ENVIRONMENT is given that same prompt spelling. Only the
+  copy's `work` directory is added as an allowed work root — never `%TEMP%`/a prefix, the
+  snapshot root or its marker/canary, a sibling or other active snapshot, the real project, or a
+  `..`/junction escape. Concurrent reviews have independent bindings.
+- **The real project's gate configuration remains authoritative.** For the bound reviewer child,
+  `resolveApprovalState` takes the project from the scope entry (the real project) regardless of
+  the session's working directory or a `workspace_dir` argument. Rewriting the copy's
+  `.dsh/workflow.yml` (for example to `strength: off`, a higher threshold, `denyHighAlways:
+  false` and `exemptTools: [pwsh]`) or deleting it does not weaken, disable or change the gate
+  that judges the reviewer; the per-project monotonic memory is keyed by the real project. Normal
+  agents, and a normal agent whose cwd is a temp directory, never receive a review scope and
+  keep their previous configuration behavior.
+- **The monotonic and opt-in gate memory is alias-insensitive.** The parent session may have
+  opened the project through a junction, an 8.3 short name or a symlinked temp path, while the
+  bound reviewer child reads the canonical real project. `projectKey` now canonicalizes through
+  the same native realpath (falling back to the resolved spelling; lowercased on win32), so the
+  parent and reviewer child share one `strongestByProject`/`optedInByProject` key. A direct
+  low-risk edit that sets the real `.dsh/workflow.yml` to `strength: off`, or deletes it, cannot
+  be ignored for the parent but adopted (or read as inactive) by the reviewer child on its first
+  gated call. This closes the round-2 regression on aliased project paths.
+- **Classification and reviewer policy stay narrow.** With an active scope, a candidate path
+  that resolves inside the registered copy is treated as inside for `workdir`/destination
+  containment; project containment is otherwise unchanged, so real-project paths keep their
+  previous classification and are not redefined by the scope. Shell calls remain medium and
+  still reach the approval reviewer; exfiltration and the monotonic high-risk guard are
+  untouched. For the bound child only, the approval reviewer's ENVIRONMENT gains a
+  `reviewWorkspace` path (the live copy), and its policy states that ordinary reads, writes,
+  tests, builds and the project's own test/build/check scripts in that copy are project-local,
+  while paths outside both the session project and the copy keep the normal rules. The reviewer
+  prompt now says the copy may be passed as `workdir`/`cwd`; the 0.5.2/0.5.3 prompt-only
+  "do NOT pass the workdir" workaround and its shell-quoting examples were removed.
+- **What remains host-limited.** This is a plugin-side fix. It does not move the reviewer's host
+  cwd/sandbox root or the default tool cwd; the real project is still protected by the unchanged
+  transactional snapshot/fence/restore mechanism, not by making it read-only. On a host/provider
+  that does not return the started child's identity (or ignores `childId`), no scope is bound and
+  behavior falls back to the previous outside-project classification rather than widening
+  anything. A non-continuable/external provider is never given a reserved `childId`; the scope
+  binds from the returned receipt identity (or not at all if the host returns none). The published
+  `0.3.0-rc.5` and installed `0.4.0-alpha.2` contracts include the optional `childId`/activation
+  receipt identity; alpha.2 requires a continuable provider for a reserved id, which is why
+  reservation is gated on that advertisement. The legacy `start` handle's `id` is used when that
+  contract is selected. Stable DSH 0.3.0-rc.5 remains not installed or live-tested. This release
+  commit has repository tests, mutation harnesses and independent review; **0.5.4 itself is not
+  yet deployed or live-tested** (root deployment/restart and a live post-restart review are the
+  remaining verification steps).
+- **0.5.3 live status (observed, not a 0.5.4 claim).** The running alpha.2 host banner reports
+  **v0.5.3**; after the deploy/restart the process started with main **21:10:24** and helper
+  **21:10:30** (~6 s). The two pending ~11 MB reviewer snapshots left by the old cleanup were
+  removed automatically after that restart, and the pending list became empty. 0.5.2 had been
+  live-verified after its own restart with a real `workflow_review` overall **9.14**.
+- **Tests.** `node run-unit-tests.mjs`: **860 tests, 858 pass, 0 fail, 2 skipped** (the two skips
+  are the existing sandbox-only pipe/browser cases). New coverage in `test/approval.test.mjs`
+  and `test/review-isolation.test.mjs`: active copy allowed only for the bound child; unbound,
+  sibling, wrong-parent, non-subagent and normal-agent sessions refused; aliased temp-root prompt
+  spelling accepted while the snapshot root stays outside; a non-continuable activation provider
+  receives no reserved id and binds from its receipt; a bound child's `workspace_dir` cannot select
+  another project's gate; an aliased-project parent and its bound reviewer child share the
+  monotonic/opt-in memory after the real config is weakened or deleted; sibling snapshot,
+  snapshot root/marker/canary, `..`, outside paths and a junction pointing at the real project
+  refused; a replaced `work` junction invalidates the scope; real-project gate authority and copy
+  `.dsh` rewrite/delete; concurrent independent scopes and release; both `start` and
+  `startActivation` receipt shapes; success, error, cancellation, retry, pre-start binding and
+  non-isolated review; both alpha text and native structured-output paths. Covering mutation
+  harnesses were extended with approval mutants M74–M81 and isolation mutants I21–I24.
 
 ## [0.5.3] — 2026-12-26
 
@@ -116,9 +210,11 @@ live until it has been synced and DSH restarted.
   ~11 MB** and restored the observed fast startup (the 2026-12-26 19:45 startup: main 19:45:20 to
   helper 19:45:25). That exclusion is user configuration and was not changed by this release; the
   cleanup EPERM still occurred under it, confirming large size was not the trigger. This entry
-  records 0.5.3 source changes and their repository verification only: **0.5.3 was not deployed or
-  live-tested when this entry was written.** The stable DSH 0.3.0-rc.5 line remains not installed
-  or live-tested; `engines.dsh` and the peer dependency ranges are unchanged.
+  recorded 0.5.3 source changes and their repository verification: **0.5.3 was not deployed or
+  live-tested when this entry was written.** It was later deployed to the running alpha.2 host and
+  live-verified after a restart — see the 0.5.4 entry for the observed v0.5.3 banner, startup
+  timings and automatic removal of the two pending snapshots. The stable DSH 0.3.0-rc.5 line
+  remains not installed or live-tested; `engines.dsh` and the peer dependency ranges are unchanged.
 
 ## [0.5.2] — 2026-12-26
 

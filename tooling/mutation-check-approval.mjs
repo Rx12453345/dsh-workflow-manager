@@ -823,6 +823,90 @@ const MUTANTS = [
     suite: 'unit',
     expect: /medium|working directory outside the project/,
   },
+  {
+    id: 'M74',
+    what: 'the live review copy is ignored by containment, so a reviewer workdir/destination inside its registered snapshot copy is still refused as outside the project',
+    file: 'lib/approval.js',
+    find: `    canonicalContainmentAgainst(candidate, reviewScope.workDir, cwd) === 'inside'`,
+    replace: `    false`,
+    suite: 'unit',
+    expect: /review|outside the project|inside/,
+  },
+  {
+    id: 'M75',
+    what: 'a live review scope turns EVERY outside candidate into inside (not just the registered copy), so sibling snapshots, the snapshot root and escapes are whitelisted',
+    file: 'lib/approval.js',
+    find: `    canonicalContainmentAgainst(candidate, reviewScope.workDir, cwd) === 'inside'`,
+    replace: `    true`,
+    suite: 'unit',
+    expect: /sibling|snapshot|outside|escape/,
+  },
+  {
+    id: 'M76',
+    what: 'the bound reviewer child is judged by the copy or cwd gate configuration instead of the real project, so a snapshot .dsh edit can weaken the gate',
+    file: 'lib/approval-state.js',
+    find: `  const projectDir =
+    reviewScope !== null
+      ? reviewScope.projectDir
+      : explicitProjectDir !== ''
+        ? explicitProjectDir
+        : sessionCwd(exec)`,
+    replace: `  const projectDir =
+    explicitProjectDir !== ''
+      ? explicitProjectDir
+      : sessionCwd(exec)`,
+    suite: 'unit',
+    expect: /copy|llm-only|authoritative/,
+  },
+  {
+    id: 'M77',
+    what: 'a review scope binding ignores the reviewer parent session, so a child with the bound id under another parent is authorised',
+    file: 'lib/review-scope.js',
+    find: `    if (entry.parentSessionId !== header.parentSession) return null`,
+    replace: `    if (false) return null`,
+    suite: 'unit',
+    expect: /parent|another parent|inherit/,
+  },
+  {
+    id: 'M78',
+    what: 'a review scope binding ignores the subagent origin, so a non-subagent session with a matching id is authorised',
+    file: 'lib/review-scope.js',
+    find: `    if (header.origin !== 'subagent') return null`,
+    replace: `    if (false) return null`,
+    suite: 'unit',
+    expect: /origin|non-subagent|root/,
+  },
+  {
+    id: 'M79',
+    what: 'a review scope is trusted after its registered copy stops being a live plain directory (for example replaced by a junction to the real project)',
+    file: 'lib/review-scope.js',
+    find: `    if (!snapshotStillLive(entry)) {`,
+    replace: `    if (false) {`,
+    suite: 'unit',
+    expect: /replaced|live copy|junction|link/,
+  },
+  {
+    id: 'M80',
+    what: 'the scope containment reverts to the lexical check against the canonical root, so an aliased temp-root prompt path (macOS /var, Windows 8.3/case) is still treated as outside',
+    file: 'lib/approval.js',
+    find: `    canonicalContainmentAgainst(candidate, reviewScope.workDir, cwd) === 'inside'`,
+    replace: `    containmentAgainst(candidate, reviewScope.workDir, cwd) === 'inside'`,
+    suite: 'unit',
+    expect: /alias|workdir|outside|scope/,
+  },
+  {
+    id: 'M81',
+    what: 'the monotonic/opt-in gate memory is keyed by the raw spelling again, so a reviewer child on the canonical project path no longer shares its aliased parent session memory (a real-config downgrade or deletion is adopted by the reviewer child)',
+    file: 'lib/approval-state.js',
+    find: `  try {
+    base = realpathSync.native ? realpathSync.native(base) : realpathSync(base)
+  } catch {
+    // keep the resolved spelling
+  }`,
+    replace: `  // alias-canonicalisation removed by mutant`,
+    suite: 'unit',
+    expect: /alias|monotonic|llm-only|share|downgrade/,
+  },
 ]
 
 function run(suite) {

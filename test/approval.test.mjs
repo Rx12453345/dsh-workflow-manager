@@ -19,7 +19,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, readFileSync, existsSync, realpathSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readdirSync, writeFileSync, symlinkSync, rmSync, rmdirSync, unlinkSync, readFileSync, existsSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -55,6 +55,8 @@ import {
   isGateConfigurationWrite,
 } from '../lib/approval.js'
 import { resolveApprovalState, clearApprovalStateCache } from '../lib/approval-state.js'
+import { registerReviewScope, findReviewScopeForExec } from '../lib/review-scope.js'
+import { createReviewSnapshot } from '../lib/review-sandbox.js'
 import { applyCore } from '../lib/index.js'
 import { DEFAULT_CONFIG, resolveConfig, configWarnings } from '../lib/config.js'
 import { renderStatus, buildStatus, validateSettingValue, runSet, buildSetToolDefinition } from '../lib/tools.js'
@@ -2990,5 +2992,673 @@ test('a direct file edit cannot weaken the running gate, and deleting the file c
   } finally {
     rmSync(dir, { recursive: true, force: true })
     clearApprovalStateCache()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// the live reviewer snapshot scope (0.5.4)
+// ---------------------------------------------------------------------------
+
+/**
+ * A real project plus a real `dsh-review-*` copy, with the scope registered for one review.
+ *
+ * The registry re-resolves every path and refuses anything that is not this plugin's snapshot
+ * layout, so the tests cannot use invented strings: they build the same directory shapes
+ * `createReviewSnapshot` builds. The fixture also removes the project and snapshot afterwards.
+ */
+function reviewScopeFixture(t, options = {}) {
+  const {
+    projectConfig = 'approval:\n  strength: llm-only\n',
+    copyConfig = null,
+    parentSessionId = 'parent-session-1',
+  } = options
+  clearApprovalStateCache()
+  const project = makeProject(projectConfig)
+  const root = mkdtempSync(join(tmpdir(), 'dsh-review-'))
+  const work = join(root, 'work')
+  mkdirSync(work)
+  if (copyConfig !== null) {
+    mkdirSync(join(work, '.dsh'))
+    writeFileSync(join(work, '.dsh', 'workflow.yml'), copyConfig, 'utf8')
+  }
+  t.after(() => {
+    // Remove a link at `work` WITHOUT recursing through it; only then remove the snapshot root.
+    // The replacement-copy test plants a junction here on purpose, and a recursive delete through
+    // a junction would target the real project (the exact incident this plugin exists for).
+    try {
+      const entry = existsSync(root)
+        ? readdirSync(root, { withFileTypes: true }).find(candidate => candidate.name === 'work')
+        : undefined
+      if (entry?.isSymbolicLink()) {
+        if (process.platform === 'win32') rmdirSync(work)
+        else unlinkSync(work)
+      } else if (existsSync(work)) {
+        rmSync(work, { recursive: true, force: true })
+      }
+    } catch {
+      // best effort cleanup; a leftover snapshot root is not a test failure
+    }
+    for (const dir of [root, project]) {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        // best effort cleanup
+      }
+    }
+    clearApprovalStateCache()
+  })
+  const handle = registerReviewScope({
+    projectDir: project,
+    rootDir: root,
+    workDir: work,
+    parentSessionId,
+    label: 'independent review: test',
+  })
+  assert.ok(handle, 'a real snapshot layout must register a live review scope')
+  return { project, root, work, handle, parentSessionId }
+}
+
+/** A pending call made by the reviewer child of one review fixture. */
+function reviewerExec(fixture, overrides = {}) {
+  const {
+    id = 'child-session-1',
+    cwd = fixture.project,
+    name = 'write',
+    args = { path: join(fixture.work, 'notes.md'), content: 'hi' },
+  } = overrides
+  return makeExec({
+    name,
+    arguments: args,
+    agent: {
+      session: {
+        header: {
+          id,
+          parentSession: fixture.parentSessionId,
+          origin: 'subagent',
+          cwd,
+        },
+        requestHeader: () => ({ config: { provider: 'test-provider', model: 'test-model' } }),
+      },
+    },
+  })
+}
+
+test('an active review snapshot workdir is an allowed work root only for its bound reviewer child', t => {
+  const fixture = reviewScopeFixture(t)
+  const gate = gateOf({ strength: 'llm-only' })
+  const child = reviewerExec(fixture, { id: 'child-1' })
+  const sibling = reviewerExec(fixture, { id: 'child-sibling' })
+  const normal = makeExec({
+    name: 'write',
+    arguments: { path: join(fixture.work, 'notes.md'), content: 'hi' },
+    cwd: fixture.project,
+  })
+  const writeInside = reviewerExec(fixture, {
+    id: 'child-1',
+    name: 'write',
+    args: { path: join(fixture.work, 'notes.md'), content: 'hi' },
+  })
+  const shell = reviewerExec(fixture, {
+    id: 'child-1',
+    name: 'pwsh',
+    args: { description: 'Run config check', command: 'node run-config-check.mjs', workdir: fixture.work },
+  })
+
+  // A registered but UNBOUND entry grants nothing: the child is not known yet.
+  assert.equal(findReviewScopeForExec(child), null)
+  assert.equal(fixture.handle.current()?.childSessionId, null)
+  const before = classifyRisk(writeInside, gate)
+  assert.equal(before.risk, 'medium')
+  assert.match(before.reason, /location outside the project/)
+  const shellBefore = classifyRisk(shell, gate)
+  assert.equal(shellBefore.risk, 'medium')
+  assert.match(shellBefore.reason, /working directory outside the project/)
+
+  assert.equal(fixture.handle.bind('child-1'), true)
+  const scope = findReviewScopeForExec(child)
+  assert.ok(scope, 'the bound child must resolve its live scope')
+  assert.equal(scope.workDir, realpathSync.native(fixture.work))
+  assert.equal(scope.projectDir, realpathSync.native(fixture.project))
+  assert.equal(findReviewScopeForExec(sibling), null, 'a sibling subagent is not this reviewer')
+  assert.equal(findReviewScopeForExec(normal), null, 'a normal agent has no review scope')
+
+  // The bound child's copy is now an allowed work root for both destinations and workdirs.
+  const inside = classifyRisk(writeInside, gate, { reviewScope: scope })
+  assert.equal(inside.risk, 'low')
+  assert.match(inside.reason, /every path-shaped argument stays inside the project/)
+  const shellWithScope = classifyRisk(shell, gate, { reviewScope: scope })
+  assert.equal(shellWithScope.risk, 'medium', 'a shell stays medium; only the outside-workdir flag is gone')
+  assert.match(shellWithScope.reason, /shell\/exec transport/)
+  assert.doesNotMatch(shellWithScope.reason, /working directory outside the project/)
+
+  // The unbound sibling and the normal agent still get the pre-existing refusal.
+  for (const nonReviewer of [sibling, normal]) {
+    const verdict = classifyRisk(
+      { ...writeInside, agent: nonReviewer.agent },
+      gate,
+      { reviewScope: findReviewScopeForExec(nonReviewer) },
+    )
+    assert.equal(verdict.risk, 'medium')
+    assert.match(verdict.reason, /location outside the project/)
+  }
+
+  // Releasing the scope removes the authorisation immediately.
+  fixture.handle.release()
+  assert.equal(findReviewScopeForExec(child), null)
+  assert.equal(fixture.handle.bind('child-1'), false, 'a released entry cannot be rebound')
+  const after = classifyRisk(writeInside, gate, { reviewScope: null })
+  assert.equal(after.risk, 'medium')
+  assert.match(after.reason, /location outside the project/)
+})
+
+test('the real project gate configuration stays authoritative over the reviewer copy', t => {
+  const fixture = reviewScopeFixture(t, {
+    projectConfig: 'approval:\n  strength: llm-only\n',
+    // A copy that tries to disable the gate. The reviewer can edit this freely.
+    copyConfig: 'approval:\n  strength: off\n',
+  })
+  fixture.handle.bind('child-1')
+  const realCwd = reviewerExec(fixture, { id: 'child-1' })
+  const copyCwd = reviewerExec(fixture, { id: 'child-1', cwd: fixture.work })
+
+  for (const [label, exec] of [
+    ['the reviewer session in the real project', realCwd],
+    ['the reviewer session with its cwd on the disposable copy', copyCwd],
+  ]) {
+    const state = resolveApprovalState(exec, {}, { defaults: DEFAULTS })
+    assert.equal(state.active, true, `${label} must keep the real project's gate active`)
+    assert.equal(state.projectDir, realpathSync.native(fixture.project), label)
+    assert.equal(state.gate.strength, 'llm-only', `${label}: the copy's "off" must not weaken the gate`)
+    assert.equal(state.gate.usable, true)
+    assert.equal(state.reviewScope?.workDir, realpathSync.native(fixture.work))
+  }
+
+  // Rewriting the snapshot's gate file cannot change what judges the next call.
+  writeFileSync(
+    join(fixture.work, '.dsh', 'workflow.yml'),
+    'approval:\n  strength: off\n  riskThreshold: high\n  denyHighAlways: false\n  exemptTools: [pwsh]\n',
+    'utf8',
+  )
+  const edited = resolveApprovalState(realCwd, {}, { defaults: DEFAULTS })
+  assert.equal(edited.gate.strength, 'llm-only')
+  assert.equal(edited.gate.riskThreshold, 'medium')
+  assert.equal(edited.gate.denyHighAlways, true)
+  assert.deepEqual(edited.gate.exemptTools, [])
+
+  // Removing the copy's `.dsh` cannot switch the gate off either.
+  rmSync(join(fixture.work, '.dsh'), { recursive: true, force: true })
+  const noCopyConfig = resolveApprovalState(realCwd, {}, { defaults: DEFAULTS })
+  assert.equal(noCopyConfig.active, true)
+  assert.equal(noCopyConfig.gate.strength, 'llm-only')
+
+  // A NORMAL agent with the copy as its cwd is not mapped to the review's project: it sees the
+  // copy's own configuration (currently none), exactly as it did before this feature.
+  const normal = makeExec({ name: 'write', arguments: { path: 'notes.md', content: 'hi' }, cwd: fixture.work })
+  const normalState = resolveApprovalState(normal, {}, { defaults: DEFAULTS })
+  assert.equal(normalState.reviewScope, null)
+  assert.equal(normalState.projectDir, realpathSync.native(fixture.work))
+  assert.equal(normalState.active, false)
+})
+
+test('review scope does not whitelist sibling copies, the snapshot root, escapes or junctions', t => {
+  const fixture = reviewScopeFixture(t)
+  fixture.handle.bind('child-1')
+  const gate = gateOf({ strength: 'llm-only' })
+  const scope = findReviewScopeForExec(reviewerExec(fixture, { id: 'child-1' }))
+  assert.ok(scope)
+  const writeTo = path =>
+    classifyRisk(
+      reviewerExec(fixture, { id: 'child-1', name: 'write', args: { path, content: 'hi' } }),
+      gate,
+      { reviewScope: scope },
+    )
+  const shellIn = workdir =>
+    classifyRisk(
+      reviewerExec(fixture, { id: 'child-1', name: 'pwsh', args: { command: 'node x.js', workdir } }),
+      gate,
+      { reviewScope: scope },
+    )
+
+  const siblingRoot = mkdtempSync(join(tmpdir(), 'dsh-review-'))
+  const siblingWork = join(siblingRoot, 'work')
+  mkdirSync(siblingWork)
+  t.after(() => {
+    try {
+      rmSync(siblingRoot, { recursive: true, force: true })
+    } catch {
+      // best effort cleanup
+    }
+  })
+
+  const refused = [
+    join(siblingWork, 'planted.js'),
+    join(fixture.root, 'snapshot.json'),
+    join(fixture.root, 'canary.txt'),
+    join(fixture.work, '..', 'canary.txt'),
+    join(fixture.work, 'sub', '..', '..', 'outside.txt'),
+    // Lexically this collapses to <copy>/inside.txt, but a link named `link` would be resolved
+    // by the OS before `..`; the scope refuses every dot-dot spelling rather than guessing.
+    `${fixture.work}/link/../inside.txt`,
+    join(tmpdir(), `unrelated-${process.pid}.txt`),
+  ]
+  for (const path of refused) {
+    const verdict = writeTo(path)
+    assert.equal(verdict.risk, 'medium', `${path} must not be authorised by the review scope`)
+    assert.match(verdict.reason, /location outside the project/)
+  }
+  // The snapshot ROOT is not the allowed root; only its `work` copy is.
+  const rootShell = shellIn(fixture.root)
+  assert.equal(rootShell.risk, 'medium')
+  assert.match(rootShell.reason, /working directory outside the project/)
+
+  // An absolute real-project path keeps exactly its pre-existing classification: the scope adds
+  // the copy, it does not redefine what the real project is.
+  const realProjectPath = writeTo(join(fixture.project, 'notes.md'))
+  assert.equal(realProjectPath.risk, 'low')
+
+  // A junction planted inside the copy that points at the real project must not turn a write
+  // "through the copy" into an allowed one.
+  const link = join(fixture.work, 'escape')
+  let linked = false
+  try {
+    symlinkSync(fixture.project, link, 'junction')
+    linked = true
+  } catch {
+    linked = false
+  }
+  if (linked) {
+    try {
+      const throughLink = writeTo(join(link, 'evil.js'))
+      assert.equal(throughLink.risk, 'medium')
+      assert.match(throughLink.reason, /location outside the project/)
+    } finally {
+      try {
+        if (process.platform === 'win32') rmdirSync(link)
+        else unlinkSync(link)
+      } catch {
+        // The fixture's after() is the final cleanup; this just removes the link first.
+      }
+    }
+  }
+})
+
+test('a bound reviewer shell workdir reaches the gate reviewer with the sanctioned copy in its environment', async t => {
+  const fixture = reviewScopeFixture(t)
+  fixture.handle.bind('child-1')
+  const scope = findReviewScopeForExec(reviewerExec(fixture, { id: 'child-1' }))
+  assert.ok(scope)
+  const resolveGate = () => ({
+    active: true,
+    optedIn: true,
+    projectDir: realpathSync.native(fixture.project),
+    gate: gateOf({ strength: 'llm-only' }),
+    reviewScope: scope,
+  })
+  const llm = fakeLlm('{"risk":"medium","decision":"allow"}')
+  const gate = createApprovalGate({ resolveGate, getLlm: () => llm })
+  const exec = reviewerExec(fixture, {
+    id: 'child-1',
+    name: 'pwsh',
+    args: { description: 'Run config check', command: 'node run-config-check.mjs', workdir: fixture.work },
+  })
+  const spy = nextSpy()
+  assert.deepEqual(await gate.listener(exec, spy.next), { kind: 'allow' })
+  assert.equal(spy.calls.count, 1)
+  assert.equal(gate.counters.reviewerCalls, 1)
+
+  const text = llm.calls[0].messages[0].content[0].text
+  const environment = JSON.parse(
+    text.slice(text.indexOf('ENVIRONMENT\n') + 'ENVIRONMENT\n'.length, text.indexOf('\n\nPENDING_ACTION')),
+  )
+  assert.equal(environment.cwd, realpathSync.native(fixture.project))
+  assert.equal(environment.reviewWorkspace, fixture.work)
+  assert.match(text, /run-config-check\.mjs/)
+  assert.equal(llm.calls[0].system, APPROVAL_REVIEW_POLICY)
+  assert.match(APPROVAL_REVIEW_POLICY, /reviewWorkspace/)
+  assert.match(APPROVAL_REVIEW_POLICY, /Do not deny a call merely because an allowed working directory/)
+
+  // Without a live scope the review environment has no sanctioned copy and the workdir is again
+  // the deterministic "outside the project" reason.
+  const llmWithout = fakeLlm('{"risk":"medium","decision":"deny","reason":"outside the project"}')
+  const gateWithout = createApprovalGate({
+    resolveGate: () => ({
+      active: true,
+      optedIn: true,
+      projectDir: realpathSync.native(fixture.project),
+      gate: gateOf({ strength: 'llm-only' }),
+    }),
+    getLlm: () => llmWithout,
+  })
+  const denied = await gateWithout.listener(exec, nextSpy().next)
+  assert.equal(denied.kind, 'deny')
+  const textWithout = llmWithout.calls[0].messages[0].content[0].text
+  assert.doesNotMatch(textWithout, /reviewWorkspace/)
+  assert.match(textWithout, /"workdir"/)
+})
+
+test('review scopes are per child and release independently under concurrent reviews', t => {
+  const first = reviewScopeFixture(t, { parentSessionId: 'parent-one' })
+  const second = reviewScopeFixture(t, { parentSessionId: 'parent-two' })
+  assert.equal(first.handle.bind('child-a'), true)
+  assert.equal(second.handle.bind('child-b'), true)
+  const firstChild = reviewerExec(first, { id: 'child-a' })
+  const secondChild = reviewerExec(second, { id: 'child-b' })
+  const firstScope = findReviewScopeForExec(firstChild)
+  const secondScope = findReviewScopeForExec(secondChild)
+  assert.ok(firstScope)
+  assert.ok(secondScope)
+  assert.notEqual(firstScope.workDir, secondScope.workDir)
+
+  const gate = gateOf({ strength: 'llm-only' })
+  const writeIntoFirst = (child, scope) =>
+    classifyRisk(
+      reviewerExec(first, { id: child, name: 'write', args: { path: join(first.work, 'x.js'), content: 'x' } }),
+      gate,
+      { reviewScope: scope },
+    )
+  // Child B's scope does not authorise a path in review A's copy (or vice versa).
+  assert.equal(writeIntoFirst('child-b', secondScope).risk, 'medium')
+  assert.equal(
+    classifyRisk(
+      reviewerExec(second, { id: 'child-a', name: 'write', args: { path: join(second.work, 'x.js'), content: 'x' } }),
+      gate,
+      { reviewScope: firstScope },
+    ).risk,
+    'medium',
+  )
+  // The same call is low only with its OWN live scope.
+  assert.equal(writeIntoFirst('child-a', firstScope).risk, 'low')
+
+  first.handle.release()
+  assert.equal(findReviewScopeForExec(firstChild), null)
+  assert.ok(findReviewScopeForExec(secondChild), 'releasing one review must not release the other')
+  second.handle.release()
+  assert.equal(findReviewScopeForExec(secondChild), null)
+})
+
+test('the review scope accepts the exact prompt spelling of an aliased temp root', t => {
+  const project = makeProject('approval:\n  strength: llm-only\n')
+  const realParent = mkdtempSync(join(tmpdir(), 'dsh-alias-real-'))
+  const holder = mkdtempSync(join(tmpdir(), 'dsh-alias-link-'))
+  const aliasParent = join(holder, 'alias')
+  let linked = false
+  let snapshot
+  let handle
+  try {
+    try {
+      symlinkSync(realParent, aliasParent, process.platform === 'win32' ? 'junction' : 'dir')
+      linked = true
+    } catch {
+      linked = false
+    }
+    if (!linked) return // this host refuses directory links; there is no alias to exercise
+    snapshot = createReviewSnapshot(project, { tempRoot: aliasParent })
+    assert.equal(snapshot.ok, true, snapshot.reason)
+    const canonicalWork = realpathSync.native(snapshot.workDir)
+    assert.notEqual(snapshot.workDir, canonicalWork, 'the fixture must actually use an aliased spelling')
+    handle = registerReviewScope({
+      projectDir: project,
+      rootDir: snapshot.rootDir,
+      workDir: snapshot.workDir,
+      parentSessionId: 'parent-alias',
+    })
+    assert.ok(handle)
+    assert.equal(handle.bind('child-alias'), true)
+    const fixture = { project, work: snapshot.workDir, parentSessionId: 'parent-alias' }
+    const scope = findReviewScopeForExec(reviewerExec(fixture, { id: 'child-alias' }))
+    assert.ok(scope)
+    assert.equal(scope.workDir, canonicalWork, 'containment uses the canonical copy')
+    assert.equal(scope.displayWorkDir, snapshot.workDir, 'the approval environment keeps the prompt spelling')
+    const gate = gateOf({ strength: 'llm-only' })
+
+    // The prompt path — not a hand-written canonical alias — is what the reviewer passes.
+    const write = classifyRisk(
+      reviewerExec(fixture, {
+        id: 'child-alias',
+        name: 'write',
+        args: { path: join(snapshot.workDir, 'new.txt'), content: 'hi' },
+      }),
+      gate,
+      { reviewScope: scope },
+    )
+    assert.equal(write.risk, 'low', `aliased workdir path must be inside the scope: ${write.reason}`)
+    const shell = classifyRisk(
+      reviewerExec(fixture, {
+        id: 'child-alias',
+        name: 'pwsh',
+        args: { command: 'node x.js', workdir: snapshot.workDir },
+      }),
+      gate,
+      { reviewScope: scope },
+    )
+    assert.equal(shell.risk, 'medium', 'a shell remains medium')
+    assert.match(shell.reason, /shell\/exec transport/)
+    assert.doesNotMatch(shell.reason, /working directory outside the project/)
+
+    // The alias is only the copy. The snapshot ROOT (holding marker/canary) is still outside.
+    const rootShell = classifyRisk(
+      reviewerExec(fixture, {
+        id: 'child-alias',
+        name: 'pwsh',
+        args: { command: 'node x.js', workdir: snapshot.rootDir },
+      }),
+      gate,
+      { reviewScope: scope },
+    )
+    assert.equal(rootShell.risk, 'medium')
+    assert.match(rootShell.reason, /working directory outside the project/)
+
+    // The approval reviewer sees the same spelling as the pending action.
+    const request = buildReviewRequest({
+      cwd: project,
+      name: 'pwsh',
+      arguments: { command: 'node x.js', workdir: snapshot.workDir },
+      reviewScope: scope,
+    })
+    const environment = JSON.parse(
+      request.slice(
+        request.indexOf('ENVIRONMENT\n') + 'ENVIRONMENT\n'.length,
+        request.indexOf('\n\nPENDING_ACTION'),
+      ),
+    )
+    assert.equal(environment.reviewWorkspace, snapshot.workDir)
+  } finally {
+    try {
+      handle?.release()
+    } catch {
+      // best effort
+    }
+    if (snapshot?.ok) {
+      try {
+        rmSync(snapshot.rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+      } catch {
+        // best effort
+      }
+    }
+    if (linked) {
+      try {
+        if (process.platform === 'win32') rmdirSync(aliasParent)
+        else unlinkSync(aliasParent)
+      } catch {
+        // best effort; never recurse through the link
+      }
+    }
+    for (const dir of [holder, realParent, project]) {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        // best effort
+      }
+    }
+    clearApprovalStateCache()
+  }
+})
+
+test('a bound reviewer child cannot choose another project gate through workspace_dir', t => {
+  const fixture = reviewScopeFixture(t)
+  fixture.handle.bind('child-1')
+  const other = makeProject('approval:\n  strength: ask-user\n')
+  t.after(() => {
+    try {
+      rmSync(other, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  for (const target of [fixture.work, other]) {
+    const exec = reviewerExec(fixture, {
+      id: 'child-1',
+      name: 'workflow_set',
+      args: { path: 'approval.strength', value: 'off', workspace_dir: target },
+    })
+    const state = resolveApprovalState(exec, {}, { defaults: DEFAULTS })
+    assert.equal(state.projectDir, realpathSync.native(fixture.project))
+    assert.equal(state.active, true)
+    assert.equal(state.gate.strength, 'llm-only')
+    assert.equal(state.reviewScope?.workDir, realpathSync.native(fixture.work))
+  }
+})
+
+test('the monotonic and opt-in gate memory is shared across aliased spellings of the project', t => {
+  clearApprovalStateCache()
+  const realProject = makeProject('approval:\n  strength: llm-only\n')
+  const holder = mkdtempSync(join(tmpdir(), 'dsh-alias-project-'))
+  const aliasProject = join(holder, 'proj')
+  const root = mkdtempSync(join(tmpdir(), 'dsh-review-'))
+  const work = join(root, 'work')
+  mkdirSync(work)
+  let linked = false
+  let handle
+  try {
+    try {
+      symlinkSync(realProject, aliasProject, process.platform === 'win32' ? 'junction' : 'dir')
+      linked = true
+    } catch {
+      linked = false
+    }
+    if (!linked) return // this host refuses directory links; there is no alias to exercise
+    handle = registerReviewScope({
+      projectDir: realProject,
+      rootDir: root,
+      workDir: work,
+      parentSessionId: 'parent-alias',
+    })
+    assert.ok(handle)
+    assert.equal(handle.bind('child-alias'), true)
+    const fixture = { project: realProject, work, parentSessionId: 'parent-alias' }
+    const parentExec = makeExec({
+      name: 'write',
+      arguments: { path: 'notes.md', content: 'hi' },
+      cwd: aliasProject,
+    })
+    const childExec = reviewerExec(fixture, { id: 'child-alias', cwd: aliasProject })
+
+    // The parent session is opened through the alias and seeds the process memory.
+    const seededParent = resolveApprovalState(parentExec, {}, { defaults: DEFAULTS })
+    assert.equal(seededParent.gate.strength, 'llm-only')
+    assert.equal(seededParent.active, true)
+
+    // 1. A low-risk project-local write weakens the real .dsh/workflow.yml. The parent ignores it
+    //    (monotonic memory); the bound reviewer child must share that memory, not start a fresh
+    //    canonical key that adopts strength=off.
+    writeFileSync(join(realProject, '.dsh', 'workflow.yml'), 'approval:\n  strength: off\n', 'utf8')
+    const parentAfterEdit = resolveApprovalState(parentExec, {}, { defaults: DEFAULTS })
+    assert.equal(parentAfterEdit.gate.strength, 'llm-only')
+    const childAfterEdit = resolveApprovalState(childExec, {}, { defaults: DEFAULTS })
+    assert.equal(childAfterEdit.projectDir, realpathSync.native(realProject))
+    assert.equal(childAfterEdit.active, true)
+    assert.equal(childAfterEdit.gate.strength, 'llm-only', 'the reviewer child must share the parent monotonic gate')
+    assert.equal(childAfterEdit.gate.downgradeIgnored, true)
+
+    // 2. Simulate a fresh process: seed the memory through the alias at llm-only, then DELETE the
+    //    real opt-in file. Both parent and bound reviewer child must stay active at llm-only in
+    //    this process (optedInMissing), never inactive.
+    clearApprovalStateCache()
+    writeFileSync(join(realProject, '.dsh', 'workflow.yml'), 'approval:\n  strength: llm-only\n', 'utf8')
+    assert.equal(resolveApprovalState(parentExec, {}, { defaults: DEFAULTS }).gate.strength, 'llm-only')
+    rmSync(join(realProject, '.dsh', 'workflow.yml'))
+    const parentAfterDelete = resolveApprovalState(parentExec, {}, { defaults: DEFAULTS })
+    assert.equal(parentAfterDelete.active, true)
+    assert.notEqual(parentAfterDelete.gate.strength, 'off')
+    const childAfterDelete = resolveApprovalState(childExec, {}, { defaults: DEFAULTS })
+    assert.equal(childAfterDelete.active, true, 'the reviewer child must share the parent opt-in memory')
+    assert.equal(
+      childAfterDelete.gate.strength,
+      parentAfterDelete.gate.strength,
+      'the reviewer child shares the parent gate result after the opt-in file disappears',
+    )
+    assert.notEqual(childAfterDelete.gate.strength, 'off')
+    assert.equal(childAfterDelete.gate.optedInMissing, true)
+  } finally {
+    try {
+      handle?.release()
+    } catch {
+      // best effort
+    }
+    if (linked) {
+      try {
+        if (process.platform === 'win32') rmdirSync(aliasProject)
+        else unlinkSync(aliasProject)
+      } catch {
+        // best effort; never recurse through the link
+      }
+    }
+    for (const dir of [root, holder, realProject]) {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        // best effort
+      }
+    }
+    clearApprovalStateCache()
+  }
+})
+
+test('review scope binding requires the exact child, parent and origin, and a still-live copy', t => {
+  const fixture = reviewScopeFixture(t)
+  fixture.handle.bind('child-1')
+  const child = reviewerExec(fixture, { id: 'child-1' })
+  assert.ok(findReviewScopeForExec(child), 'the positive control: bound child, parent and subagent origin')
+
+  // The bound session id is not enough: a session with that id must also be the direct subagent
+  // of the parent that started this review.
+  const wrongParent = reviewerExec(fixture, { id: 'child-1' })
+  wrongParent.agent.session.header.parentSession = 'some-other-parent'
+  assert.equal(findReviewScopeForExec(wrongParent), null, 'another parent must not inherit the scope')
+
+  // Nor is being a subagent of the right parent enough: the child must be the bound one.
+  const wrongOrigin = reviewerExec(fixture, { id: 'child-1' })
+  wrongOrigin.agent.session.header.origin = 'root'
+  assert.equal(findReviewScopeForExec(wrongOrigin), null, 'a non-subagent session must not get a child scope')
+
+  // Replacing the registered `work` directory with a link invalidates the scope on the next lookup:
+  // the gate must not trust a path merely because it was valid when the review started.
+  const replacement = reviewScopeFixture(t)
+  replacement.handle.bind('child-replaced')
+  const replacedChild = reviewerExec(replacement, { id: 'child-replaced' })
+  assert.ok(findReviewScopeForExec(replacedChild))
+  rmSync(replacement.work, { recursive: true, force: true })
+  let linked = false
+  try {
+    symlinkSync(replacement.project, replacement.work, 'junction')
+    linked = true
+  } catch {
+    linked = false
+  }
+  if (linked) {
+    try {
+      assert.equal(
+        findReviewScopeForExec(replacedChild),
+        null,
+        'a work directory replaced by a link to the real project is not a live copy',
+      )
+    } finally {
+      try {
+        if (process.platform === 'win32') rmdirSync(replacement.work)
+        else unlinkSync(replacement.work)
+      } catch {
+        // the fixture cleanup is the final guard
+      }
+    }
   }
 })

@@ -28,7 +28,7 @@ Long-running agent work fails in ways that extra prompting does not fix:
 - **Governance and a docs fast lane** — `HANDOFF` is refused while features are still open; the only way past is an explicit `waive_open_features` with a non-empty `waiver_reason`, recorded in the state, and a waiver never waives a review. The `docs` recipe adds exactly one edge, `BUILD → EVALUATE` (skipping `VERIFY`); no recipe adds `BUILD → COMMIT`. When the project is a git checkout, the declared `changed_files` is cross-checked against `git status` with argument arrays (never a shell) for **uncommitted working-tree changes**: a path git reports and the declaration omits is **added to the evidence**, so within that working tree a subset cannot buy a shallower class — a committed part of the change is not visible to `git status` and must still be declared. The omission is reported in the verdict, the reviewer's prompt, and a bounded `git_cross_check` summary persisted in the `FEATURES.json` evidence row.
 - **Review fingerprinting that is rechecked** — the reviewed files are hashed. Editing them after the review invalidates the approval, and `workflow_status` reports `fresh` / `stale` / `unknown`; `COMMIT`/`HANDOFF` refuse a stale PASS for any reviewed feature. **Line endings are not content**: text is folded to LF (`lib/eol.js`) before hashing, so a CRLF checkout is not a false STALE while a real edit still changes the digest; binary files are hashed byte-exactly. A reviewer child that stops with `aborted`/`error` gets one bounded retry, with `attempts`/`stopReason` reported.
 - **Context isolation** — the review round-trip runs inside a delegated child and returns only a summary, so it does not consume the main conversation.
-- **Risk-graded approval gate** — `low` passes, `medium` is handled according to the configured strength, `high` is always denied through a monotonic guard that no later listener can flip back to `allow`. Classification is **by shape, not by a tool-name list**: a name that looks like a shell or a call that carries a program body is `medium`, an absolute path under any key is a destination (except under a key that names text, so a search pattern or a prompt is not one), and `cwd`/`workdir` are judged as working directories with their own reason.
+- **Risk-graded approval gate** — `low` passes, `medium` is handled according to the configured strength, `high` is always denied through a monotonic guard that no later listener can flip back to `allow`. Classification is **by shape, not by a tool-name list**: a name that looks like a shell or a call that carries a program body is `medium`, an absolute path under any key is a destination (except under a key that names text, so a search pattern or a prompt is not one), and `cwd`/`workdir` are judged as working directories with their own reason. The single scoped exception (0.5.4) is the registered disposable copy of the exact live reviewer child; it never whitelists temp paths in general.
 - **A handoff brief the next session can start from** — entering `HANDOFF` writes `.dsh/HANDOFF.md` (per work unit: `.dsh/work/<id>/HANDOFF.md`; never the tracked repository-root `HANDOFF.md`): the phase, every feature with pass/fail and review freshness, the last review per feature and what it found, the open constraints, and what blocks `COMMIT`/`HANDOFF`. Every later state write refreshes it (a phase move, or `workflow_advance action=record-review`), so `HANDOFF` being terminal no longer freezes its counts. `workflow_status` prints a bounded summary of the same builder. `modules.handoffDoc: false` turns both the file and the status section off.
 - **The state remembers what the reviewer found, and judges staleness** — a review's evidence row persists a bounded summary of its findings (dimension, severity, reachability, one-sentence title; at most 10, ordered by consequence, `issuesTotal` when truncated), which `workflow_status` and the brief print per feature; a row written before this reads as "not recorded". Staleness is then **judged**: per-file digests say which reviewed file moved, so the report separates `code changed` (a re-review is owed) from `documents only` (cosmetic — the record's code claim still holds), and answers `unknown` for a mixed set with no per-file evidence rather than guessing. The classification is the project's own `verification.*` lists, not a second rule.
 - **The gate is not writable by the session it judges** — a weakening `approval`/`verification` write needs a real user confirmation; a delegated child cannot ask one and refuses. The process keeps the strongest gate it has seen per project, so a direct file edit (or deleting the opt-in file) cannot lower or switch it off until a restart.
@@ -81,19 +81,37 @@ final text** — the alpha text path is live verified. **0.5.2 added schema vali
 parsed raw object before normalisation (fail closed) and a bounded corrective retry** for an
 unparseable or schema-invalid completed reply on that alpha path, sharing the existing
 2-attempt ceiling with transient `error`/`aborted` retries; a payload with high scores but a
-missing/extra/wrong-typed field or a bad `severity` enum can never pass. **0.5.3** hardens
-reviewer snapshot cleanup and startup (below); it is unit-, smoke- and mutation-harness-tested
-in the repository and **not yet deployed or live-tested** — the installed copy changes only
-when the profile is synced and DSH restarted. The stable RC.5 path remains not installed or
-live-tested. `package.json` declares `engines.dsh` covering both lines.
+missing/extra/wrong-typed field or a bad `severity` enum can never pass. **0.5.3** was deployed
+to the running DSH 0.4.0-alpha.2 host and live-verified after a restart: the running status banner
+reports **v0.5.3**, the process started with main **21:10:24** and helper **21:10:30** (~6 s), and
+the two pending ~11 MB review snapshots left by the earlier cleanup were removed automatically
+after the restart — the pending list became empty. **0.5.4** is the formal reviewer-workdir
+approval fix described below; this release commit records its repository verification, while
+the installed copy still needs the root deployment/restart and live verification. The stable
+RC.5 path remains not installed or live-tested. `package.json` declares `engines.dsh` covering
+both lines.
 
-When the reviewer works on the disposable copied workspace, its prompt also asks it not to
-pass the copy path as a shell tool's `workdir`/`cwd` parameter (the copy lies outside the
-session project and the approval layer may refuse the call); it can use
-`Set-Location -LiteralPath '<copy>'` on PowerShell, `cd '<copy>'` on a POSIX shell inside the
-command, or explicit paths inside the copy. That is prompt guidance only, **not an
-approval-policy change**: the approval classification, exemptions and gate are untouched, and
-a refusal for a path outside the session project may still occur.
+**Reviewer workdir and approval (0.5.4).** A reviewer's disposable copy lies outside the
+session project, so a shell `workdir` pointing at it used to be classified as "outside the
+project" and the llm-only approval reviewer refused the call as an unverified script in a
+temporary directory. 0.5.4 registers the live copy for that exact reviewer child as an approval
+work root (`lib/review-scope.js`): the binding is per review, bound to the child the host
+actually started (the plugin reserves the `childId` on `startActivation` only for providers that
+advertise `continuable: true`, and otherwise binds from the activation receipt; the older `start`
+contract uses its returned run id), valid only while the registered snapshot copy is still a
+live plain directory, and released on completion, failure, cancellation and retry. `%TEMP%`,
+the `dsh-review-*` prefix, the snapshot root's marker/canary, sibling snapshots and the real
+project are never whitelisted by it; `..` and junction escapes remain outside. Scope containment
+compares canonical native realpaths (case-insensitively on Windows), so the prompt's aliased copy
+spelling (`/var` vs `/private/var`, Windows 8.3/case) is accepted without widening the root. The gate
+configuration is still read from the real project (editing or deleting the copy's
+`.dsh/workflow.yml` cannot weaken it, and the monotonic/opt-in gate memory key is canonicalized by
+native realpath so a parent session opened through an alias shares one gate history with its
+reviewer child), shell calls remain medium and still go to the approval
+reviewer, and exfiltration/high-risk guards are unchanged. The reviewer prompt now permits the
+copy path as `workdir`/`cwd`; the old prompt-only "do NOT pass it" workaround was removed. The
+host sandbox root and default tool cwd are unchanged: the real project remains protected by the
+snapshot/fence/restore transaction. This is a plugin-side fix; no host version is hardcoded.
 
 **Reviewer snapshot cleanup and startup (0.5.3).** The reviewer's disposable copy is deleted
 through the guards above. On Windows a child process whose current working directory is still
@@ -108,7 +126,7 @@ link. Cancelling a review stops the cleanup waits (a still-present root is left 
 janitor), and the best-effort pre-sweep wait is bounded to 15.5 s so a review can never be held up
 by a long background cleanup. Excluding `.tmp` via `review.snapshot.exclude` reduced reviewer
 snapshots in this repository from 213 MB to ~11 MB; that is user configuration, not a default.
-`engines.dsh` and the peer dependency ranges are unchanged from 0.5.2.
+`engines.dsh` and the peer dependency ranges are unchanged from 0.5.3.
 
 ### What you should see after installing
 

@@ -379,6 +379,19 @@ directory.
 A: Read the refusal — it states **the reason and the remedy**. **Follow it; do not work around it** (see
 §9).
 
+**Q: The reviewer wants to run a shell command with `workdir` set to its disposable
+`dsh-review-*` copy — is that allowed?**
+A: Yes, since **0.5.4**. While the review is running, the plugin registers that exact disposable
+`work` copy as an approval work root for the reviewer child it started, so a shell `workdir`/`cwd`
+set to the copy is accepted without the old prompt-only advice to avoid it (changing directory
+inside the command is still fine). The registration is live and per-child, removed when the review
+ends, and is never a wildcard over the temp directory or `dsh-review-*` names; sibling snapshots,
+the snapshot root's marker/canary, `..`/junction escapes and the real project are not covered by
+it. The gate configuration still comes from the real project, so editing or deleting the copy's
+`.dsh/workflow.yml` cannot weaken the approval gate judging the reviewer. Shell calls can still
+need approval, and paths outside the copy keep the normal policy. The real project remains
+protected by the unchanged snapshot/fence/restore checks rather than by the approval work root.
+
 **Q: Why does every round run so many tests?**
 A: Under the default policy, it does. Enable `verification.policy=enforced` to let **documentation and
 UI changes** run less.
