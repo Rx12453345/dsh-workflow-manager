@@ -361,6 +361,20 @@ project, use `workflow_set` **inside that project**.
 A: **What it says does not count.** Only after `workflow_review` has genuinely run once can
 `workflow_advance action=record-review` mark the feature complete.
 
+**Q: A review left a `dsh-review-*` folder in my temp directory, or DSH seemed slow to start
+after a review.**
+A: The reviewer works on a disposable copy. Its cleanup waits a few seconds when a child process
+still has that copy as its working directory (Windows refuses the delete with `EPERM` until the
+child exits), then records the root in the pending-cleanup list if the wait is exhausted. Since
+0.5.3, startup cleanup runs about five seconds after mount — never during mount — and retries in
+the background for up to ten minutes; `workflow_status` shows any pending leftovers with attempts
+and the failing path. Cancelling a review stops waiting for its cleanup; any still-present root
+stays listed for the background janitor. The plugin never kills a process and never follows a link. If a root is
+still listed after the review's children have exited, delete it with the
+`Remove-Item -LiteralPath '<root>' -Recurse -Force` command in the report or status. Excluding
+`.tmp` in `review.snapshot.exclude` keeps snapshots small in a repository with a large temp
+directory.
+
 **Q: Why was my tool call refused?**
 A: Read the refusal — it states **the reason and the remedy**. **Follow it; do not work around it** (see
 §9).

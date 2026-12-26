@@ -3,7 +3,7 @@
 All notable changes to this project are documented here.
 Entries are grouped by the date the work landed; the version line is the one recorded in `package.json`.
 
-Version recorded in `package.json`: **0.5.2**.
+Version recorded in `package.json`: **0.5.3**.
 
 `0.3.0` is the **recovered checkout**: the tree rebuilt from the session logs (see
 [`docs/RECOVERY.md`](docs/RECOVERY.md)) plus the P3 changes. It was **deployed as 0.3.0 on
@@ -19,6 +19,106 @@ Deployment is not uniform: a `file:` dependency is a **copy, not a symlink**, so
 live until it has been synced and DSH restarted.
 
 ---
+
+## [0.5.3] — 2026-12-26
+
+### Fixed — reviewer snapshot cleanup survives a Windows child's working directory, and mount never waits on it
+
+- **Confirmed root cause: current-directory occupancy, not an open handle, read-only files or
+  size.** On Windows, deleting a reviewer snapshot's `work` directory with Node's `fs.rmSync`
+  returns `EPERM, syscall=rm` while a child or grandchild process has its CURRENT WORKING
+  DIRECTORY inside that snapshot copy. A plain open file handle was tested and did NOT reproduce
+  it; read-only files/dirs did NOT; and the failure still happened with `.tmp` excluded at
+  ~11 MB, so size did NOT. A child spawned with `cwd` inside the snapshot reproduced it
+  immediately, and deletion succeeded once that child exited. Reviewer-spawned test runners can
+  briefly outlive the reviewer and inherit a cwd inside the disposable copy.
+- **Node's `rmSync` retry was not a wait for this failure class.** `maxRetries: 8, retryDelay: 250`
+  returned in ~1 ms for the directory-EPERM — not the ~9 s it appeared to buy. The plugin no
+  longer relies on it: the synchronous guarded delete makes one attempt per target and passes no
+  `maxRetries`/`retryDelay`.
+- **Genuine bounded outer retry, with every guard re-run.** The awaited removal path
+  (`removeReviewSnapshotAsync`, used by review completion and the background sweep) re-runs EVERY
+  safety guard before each attempt — snapshot-root realpath, `dsh-review-*` name, temp-root
+  containment, root and copy reparse-point checks, project containment, full link scan, canary and
+  marker — then deletes the copy and the root with `fs.promises.rm`. The canary and marker are
+  now checked BEFORE the copy is removed (the old order deleted the copy first and only then
+  discovered the root was not provably ours, destroying evidence it was kept for). Only transient
+  busy-directory codes (`EPERM`, `EBUSY`, `ENOTEMPTY`) are retried, after real waits of 500, 1000,
+  2000, 4000 and 8000 ms (15.5 s total: initial attempt + at most five retries). A guard refusal is
+  never retried; a non-transient fs error (e.g. `EACCES`) is not retried by the outer schedule
+  (it is kept and registered like any other failed delete, so a later sweep may try again); an
+  abort during a wait stops without another attempt. When the schedule is exhausted, the
+  kept/`EPERM` record is registered durably exactly as before (root + copy-paste remedy), and the
+  synchronous single-attempt `removeReviewSnapshot`/`sweepPendingSnapshots` remain for
+  compatibility.
+- **Review completion waits out brief cwd occupancy.** `runReview` awaits the async cleanup and the
+  pre-review sweep, so a child that exits during the waits no longer leaves a snapshot behind in
+  the common case; only an exhausted schedule registers a pending leftover. The caller's
+  cancellation reaches BOTH waits: an abort during the final cleanup wait returns promptly
+  (`canceled:true`), the still-present root is registered and the janitor finishes it later. The
+  pre-sweep is best effort and bounded by one outer-retry budget (`15.5 s`), shared by its wait
+  for the cleanup lock and its retry waits, so a review can never wait out a background janitor's
+  whole 10-minute window; when the budget expires the review proceeds and pending entries stay
+  untouched. Because the pre-sweep is now awaited, cancellation is re-checked AFTER it and before
+  the snapshot is created or any child is started (an independent-review round-1 finding: a review
+  cancelled during that wait used to create a snapshot and call the reviewer with an already
+  aborted signal).
+- **Startup cleanup no longer blocks mount/UI.** `applyCore` no longer calls the synchronous sweep.
+  It starts the one bounded janitor with a deferred ~5 s, unref'd first-sweep timer and logs sweep
+  results through the existing logger when they actually happen. The plugin's `ctx.effect`
+  disposer on unload stops the MODULE-LEVEL janitor (`stopCleanupRetry()`), not only the handle
+  returned at mount: the startup controller stops itself after its first sweep, and a later failed
+  review starts a new singleton, which must not survive unload (independent-review round 1). The
+  timer is cleared, in-flight retry waits are aborted and the global controller reference is
+  released. The janitor sweeps asynchronously, one item at a time, under a process-wide
+  single-flight lock shared by background sweeps, the review-start sweep and pending-entry
+  registration — so two sweeps never delete the same entry and a registration cannot be lost
+  under a sweep's stale write. Lock acquisition is abort-aware: a cancelled review queued behind
+  a long sweep returns at once with `skipped:true` and its queued task never runs. The janitor
+  keeps the 10-minute window and hard attempt ceiling (the window also stops work BETWEEN items),
+  re-reads the pending list before stopping on an empty result as a fast path — a registration
+  that lands after that read is picked up by the review path's own `ensureCleanupRetry()`, which
+  finds the global reference cleared and starts a fresh controller, so the durable obligation is
+  never lost — and never creates the state file when nothing is pending.
+- **Diagnosable pending records.** A kept reason is one line, bounded to 300 characters, and now
+  names the first failing path from `error.path` (or `error.dest`), flattened of control
+  characters and truncated; an error that reports no path says so instead of guessing. Registration
+  stores the reason bounded, and a later sweep's `lastReason` carries the original blocking
+  diagnosis (with the path) ahead of its own generic keep reason, so `workflow_status` and the
+  logs identify what blocked deletion. The status view remains read-only.
+- **Tests.** Deterministic outer-retry cases with injected remover/sleep/clock (exact schedule and
+  attempt count, no tight loop, exhaustion → pending entry with the first failing path, missing
+  path reported honestly, hostile path flattened/bounded, abort during wait, guard refusal and
+  non-transient error not retried, every retry re-runs the guards, root-delete retried), a real
+  win32 regression (a detached helper whose cwd is inside the copy exits by itself after 1.5 s;
+  the delayed retry removes the root with no user action), async sweep/single-flight/lost-update/
+  abort cases, background-controller sequential/no-overlap/window/ceiling/unload cases, a
+  cancelled sweep queued behind a held lock returning immediately, cancellation during the
+  awaited pre-sweep (no snapshot, no reviewer start, zero attempts) and during the final cleanup
+  wait (prompt return, leftover registered), the bounded pre-sweep budget letting a review
+  proceed, unload stopping a review-started janitor after the startup controller has finished,
+  and `applyCore` mount tests proving no synchronous sweep and disposer cancellation. Existing
+  synchronous deletion/sweep tests stay green; tests of the registering wrapper now `await` it
+  (the wrapper is async) using fast injected schedules. `tooling/mutation-check-isolation.mjs`
+  gains mutants I12–I20 for the new outer retry, link/canary guards, transient-error
+  classification, cleanup lock, deferred startup, unload disposer, post-sweep cancellation
+  re-check and final-cleanup signal, and I8's anchor is kept unique to the synchronous sweep.
+- **Independent review round 1 findings (all fixed before release).** The class-security review
+  returned FAIL (8.29: correctness 7, regressions 7) for: the post-pre-sweep cancellation hole;
+  the final cleanup not receiving the review signal; the unload disposer leaving a later
+  review-started janitor running; and lock acquisition not being abort-aware/bounded. All four
+  were addressed above, with regression tests and mutation mutants; the pre-sweep budget and the
+  corrected `EACCES`/re-check wording also come from that review.
+- **0.5.2 live status and the `.tmp` exclusion (observed, not a 0.5.3 claim).** 0.5.2 was deployed
+  to the running DSH 0.4.0-alpha.2 host and live-verified after a restart: a real
+  `workflow_review` passed with overall **9.14**, parsed from the reviewer's final text. Excluding
+  `.tmp` in the project's `review.snapshot.exclude` cut each reviewer snapshot from **213 MB to
+  ~11 MB** and restored the observed fast startup (the 2026-12-26 19:45 startup: main 19:45:20 to
+  helper 19:45:25). That exclusion is user configuration and was not changed by this release; the
+  cleanup EPERM still occurred under it, confirming large size was not the trigger. This entry
+  records 0.5.3 source changes and their repository verification only: **0.5.3 was not deployed or
+  live-tested when this entry was written.** The stable DSH 0.3.0-rc.5 line remains not installed
+  or live-tested; `engines.dsh` and the peer dependency ranges are unchanged.
 
 ## [0.5.2] — 2026-12-26
 

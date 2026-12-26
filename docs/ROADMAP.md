@@ -156,7 +156,7 @@ still only source-level for the **new** controls is the nine-item B5.4 walkthrou
 **lost-update** re-test — change approval strength and then risk threshold within one round-trip,
 refresh, and confirm both are the new values (NEXT-STEPS.md:2117–2143).
 
-### Structured-output contracts — dual-path status (2026-12-26, updated for 0.5.2)
+### Structured-output contracts — dual-path status (2026-12-26, updated for 0.5.3)
 The host contract differs between the two supported DSH lines, and 0.5.1+ selects its path per
 review from `subagents.getProvider(provider)?.capabilities?.outputSchema` — there is no DSH
 version-string check.
@@ -172,7 +172,7 @@ version-string check.
   the running alpha.2 host and live-verified after a restart: a real post-restart
   `workflow_review` passed with overall 9.14, parsed from the reviewer's final text.** The
   implementation is also covered by unit tests and the smoke test.
-- **Round 1 hardening (0.5.2, in source; not yet deployed or live-tested).** On the alpha text
+- **Round 1 hardening (0.5.2, deployed and live-verified on alpha.2).** On the alpha text
   path the raw parsed object is now validated against `REVIEW_OUTPUT_SCHEMA` before
   normalisation and fails closed: required top-level and nested fields, `additionalProperties:
   false` at every closed object level, array/item types, string/number/boolean types, the
@@ -185,9 +185,10 @@ version-string check.
   rejected scores reused). Transient `error`/`aborted` retries, contamination, cancellation,
   disposal and the snapshot fence behave as before; there is no third child. The native stable
   path's normal behavior is unchanged. **What is verified for 0.5.2:** the repository's unit
-  tests and the smoke test only. **What is not verified:** live behavior of the validation and
-  corrective retry on alpha.2 (or stable) — that waits for the 0.5.2 copy to be synced and a
-  real review to run.
+  tests and the smoke test, and — after the 0.5.2 copy was deployed to the running
+  DSH 0.4.0-alpha.2 host and restarted — a real post-restart `workflow_review` that passed with
+  overall **9.14**, parsed from the reviewer's final text. **What is not verified:** the stable
+  0.3.0-rc.5 line, which was not installed or live-tested.
 - **Workdir prompt mitigation (0.5.2, prompt only — not an approval-policy change).** For the
   disposable copied workspace the reviewer prompt now warns against passing the copy path as a
   shell tool's `workdir`/`cwd` parameter (the copy is outside the session project and the
@@ -196,11 +197,35 @@ version-string check.
   approval behavior, classification and exemptions are untouched; an approval refusal remains
   possible and a formal workdir handling fix is deliberately deferred to a later work unit.
   Verified by unit tests only; not a live claim.
+- **Cleanup/startup hardening (0.5.3, in source; not yet deployed or live-tested).** Confirmed
+  root cause on Windows: while a child/grandchild process has its CURRENT WORKING DIRECTORY
+  inside a reviewer snapshot copy, `fs.rmSync` returns `EPERM` for the directory remove
+  (open file handles, read-only files and large size did NOT reproduce it), and `rmSync`'s
+  `maxRetries`/`retryDelay` returned in ~1 ms instead of waiting. 0.5.3 replaces that reliance
+  with a bounded OUTER async retry (`fs.promises.rm`; 500/1000/2000/4000/8000 ms waits, all
+  guards re-run before every attempt, only `EPERM`/`EBUSY`/`ENOTEMPTY` retried, abort-friendly),
+  awaits it on review completion, defers startup cleanup (~5 s unref'd timer started by mount,
+  cancelled through `ctx.effect` on unload — the disposer stops the module-level janitor, not
+  only the startup handle), serializes sweeps and pending registration under one abort-aware
+  single-flight lock, keeps the 10-minute window/hard ceiling (also bounding work between
+  items), re-reads pending state before stopping as a fast path (a registration landing after
+  that read is picked up by the review path starting a fresh controller), re-checks cancellation
+  after the awaited pre-sweep and passes the review signal to the final cleanup (both found by
+  independent review round 1), bounds the pre-sweep by one 15.5 s budget, and records the first
+  failing path in the bounded pending `lastReason`/status/log.
+  **What is verified for 0.5.3:** repository unit tests (including the round-1 regression
+  tests), the real win32 child-cwd regression, the smoke test, and the covering mutation
+  harnesses (isolation now includes mutants I12–I20 for the new logic); 0.5.3 is **not yet
+  synced, restarted, or live-verified**. Also observed on the deployed 0.5.2: excluding `.tmp`
+  via the project's
+  `review.snapshot.exclude` reduced each reviewer snapshot from 213 MB to ~11 MB and restored the
+  observed fast startup (main 19:45:20 → helper 19:45:25 on 2026-12-26); that is user
+  configuration, not a changed default, and the cleanup EPERM still occurred under it.
 - **Stable line (DSH 0.3.0-rc.5)** still advertises `capabilities.outputSchema: true`, accepts
   `outputSchema` and returns `result.structured`. The original native path is retained, chosen
   only when the provider advertises the capability, and pinned by stable-shaped unit tests
-  against the published provider contract. It was **not installed or live-tested** for 0.5.1
-  or 0.5.2.
+  against the published provider contract. It was **not installed or live-tested** for 0.5.1,
+  0.5.2 or 0.5.3.
 
 Related, verified limitation: the model-facing `subagent` tool does **not** accept `outputSchema`
 at all, which is one concrete reason `workflow_review` exists rather than a prompt asking reviewers

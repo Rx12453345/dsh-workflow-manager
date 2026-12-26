@@ -47,15 +47,21 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { rm as rmAsync } from 'node:fs/promises'
 
 import { DEFAULT_DIMENSIONS, renderIsolation, runReview } from '../lib/review.js'
+import { applyCore } from '../lib/index.js'
 import {
   CLEANUP_ATTEMPT_CAP,
   SNAPSHOT_CANARY_NAME,
   SNAPSHOT_CLEANUP_RELEASE_GRACE_MS,
   SNAPSHOT_CLEANUP_RETRY,
+  SNAPSHOT_CLEANUP_STARTUP_DELAY_MS,
   SNAPSHOT_MARKER_NAME,
+  SNAPSHOT_PRE_REVIEW_SWEEP_BUDGET_MS,
   SNAPSHOT_REMOVE_RETRY,
+  SNAPSHOT_REMOVE_TRANSIENT_CODES,
   SNAPSHOT_ROOT_PREFIX,
   createReviewSnapshot,
   defaultCleanupStatePath,
@@ -66,8 +72,11 @@ import {
   readPendingSnapshots,
   registerPendingSnapshotCleanup,
   removeReviewSnapshot,
+  removeReviewSnapshotAsync,
+  scheduleStartupSnapshotCleanup,
   stopCleanupRetry,
   sweepPendingSnapshots,
+  sweepPendingSnapshotsAsync,
   verifyReviewSnapshot,
 } from '../lib/review-sandbox.js'
 
@@ -524,11 +533,68 @@ test('the cleanup refuses a copy that contains a link, and the project survives'
 
   const removed = removeReviewSnapshot(snapshot)
   assert.equal(removed.ok, false)
-  assert.match(removed.reason, /link/)
+  assert.match(removed.reason, /it is a link that resolves outside the project/, 'refused because of the link itself, not because the path happens to contain "link"')
+  assert.equal(removed.janitor, undefined, 'a link refusal is a guard decision, never a janitor leftover')
   assert.equal(existsSync(join(project, 'src', 'a.js')), true, 'the project is untouched')
   assert.equal(existsSync(snapshot.workDir), true, 'the copy is left in place, not deleted')
 
   rmdirSync(planted)
+})
+
+test('a link inside the copy whose target stays inside the copy is still refused', async t => {
+  // THE `inside.links > 0` BRANCH IS ONLY REACHABLE FOR A SELF-CONTAINED LINK. A link to the
+  // project or to the snapshot root's sibling is already refused earlier by the scan
+  // (`!inside.ok`, target outside the scanned copy); this case has a target INSIDE `work`, so the
+  // scan succeeds with links counted and only the explicit links check stops the recursive
+  // delete. Without this test, deleting that check survived the whole suite (mutation I13).
+  const project = makeProject(t)
+  const snapshot = createReviewSnapshot(project)
+  assert.equal(snapshot.ok, true, snapshot.reason)
+  const target = join(snapshot.workDir, 'src')
+  const link = join(snapshot.workDir, 'internal-link')
+  symlinkSync(target, link, 'junction')
+  t.after(() => {
+    try {
+      rmdirSync(link)
+    } catch {
+      // already gone
+    }
+    try {
+      rmSync(snapshot.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+
+  let calls = 0
+  const removed = removeReviewSnapshot(snapshot, {
+    rm() {
+      calls += 1
+    },
+  })
+  assert.equal(calls, 0, 'the recursive delete is never attempted for a copy containing a link')
+  assert.equal(removed.ok, false)
+  assert.match(removed.reason, /contains 1 link/)
+  assert.equal(removed.janitor, undefined, 'a contained link is a guard refusal, not a janitor leftover')
+  assert.equal(existsSync(join(project, 'src', 'a.js')), true, 'the project is untouched')
+  assert.equal(existsSync(link), true, 'the link (and therefore the copy) is left in place')
+
+  const waits = []
+  const refusedAsync = await removeReviewSnapshotAsync(snapshot, {
+    rm: async () => {
+      calls += 1
+    },
+    retryDelaysMs: [5, 5],
+    sleep: async ms => {
+      waits.push(ms)
+    },
+  })
+  assert.equal(calls, 0, 'the async form also refuses before any delete and never retries')
+  assert.deepEqual(waits, [])
+  assert.equal(refusedAsync.ok, false)
+  assert.equal(refusedAsync.attempts, 1)
+  assert.equal(refusedAsync.janitor, undefined)
+  assert.match(refusedAsync.reason, /contains 1 link/)
 })
 
 test('the cleanup refuses when the copy has been swapped for a junction to the project', t => {
@@ -575,6 +641,11 @@ test('the cleanup refuses root it cannot prove is its own snapshot', t => {
   // message nobody can act on.
   assert.equal(removed.kept, true)
   assert.equal(removed.path, snapshot.rootDir)
+  assert.equal(
+    existsSync(snapshot.workDir),
+    true,
+    'the copy is not deleted before the canary/marker guards have passed',
+  )
   assert.equal(existsSync(join(project, 'src', 'a.js')), true, 'the project is untouched')
 })
 
@@ -631,11 +702,12 @@ test('the canary must survive, or the delete is reported as unsafe', t => {
   assert.equal(existsSync(join(project, 'src', 'a.js')), true, 'the project is untouched')
 })
 
-test('the guarded delete uses the longer, bounded retry window and names the path when it still fails', t => {
+test('the guarded delete makes one sync attempt per target and hands the waiting to the outer schedule', t => {
   // THE FAILURE THIS PINS. A reviewer that ran `npm test` left its children holding the copy, and
-  // the delete lost the race: the snapshot was kept (correct) but the window was short — Node's
-  // `rmSync` backs off linearly, so the old 5 x 120 ms was only 1.8 s in total. The window is now
-  // longer and still bounded, and the failure must name the path a human has to delete.
+  // the delete lost the race. The old belief that `rmSync`'s maxRetries/retryDelay waited for this
+  // was wrong on Windows: for the cwd-occupancy EPERM the call returned in ~1 ms (8 x 250 ms was
+  // not 9 s of waiting). The wait is now an OUTER asynchronous schedule, and the synchronous form
+  // performs exactly ONE guarded rm per target, passing no maxRetries/retryDelay at all.
   const project = makeProject(t)
   const snapshot = createReviewSnapshot(project)
   assert.equal(snapshot.ok, true, snapshot.reason)
@@ -647,12 +719,14 @@ test('the guarded delete uses the longer, bounded retry window and names the pat
     }
   })
 
-  const { maxRetries, retryDelay } = SNAPSHOT_REMOVE_RETRY
-  assert.ok(maxRetries > 5, `maxRetries ${maxRetries} must exceed the old 5`)
-  assert.ok(retryDelay > 120, `retryDelay ${retryDelay} ms must exceed the old 120 ms`)
-  const windowMs = (retryDelay * maxRetries * (maxRetries + 1)) / 2
-  assert.ok(windowMs > 1_800, `the total wait ${windowMs} ms must exceed the old ~1.8 s window`)
-  assert.ok(windowMs <= 15_000, `the total wait ${windowMs} ms must stay bounded`)
+  const { delaysMs } = SNAPSHOT_REMOVE_RETRY
+  assert.deepEqual([...delaysMs], [500, 1000, 2000, 4000, 8000], 'the shipped outer schedule')
+  const totalMs = delaysMs.reduce((sum, ms) => sum + ms, 0)
+  assert.equal(totalMs, 15_500, 'the bounded total wait')
+  assert.ok(delaysMs.every(ms => Number.isFinite(ms) && ms > 0), 'no zero-delay tight loop')
+  assert.ok(SNAPSHOT_REMOVE_TRANSIENT_CODES.includes('EPERM'))
+  assert.ok(SNAPSHOT_REMOVE_TRANSIENT_CODES.includes('EBUSY'))
+  assert.ok(!SNAPSHOT_REMOVE_TRANSIENT_CODES.includes('EACCES'), 'a real permission refusal is not retried')
 
   const calls = []
   const statePath = join(makeHolder(t, 'wf-iso-cleanup-state-'), 'pending.json')
@@ -664,13 +738,13 @@ test('the guarded delete uses the longer, bounded retry window and names the pat
     },
   })
 
-  // The retry loop lives inside `rmSync`; what this module owns is the options it hands over.
+  // The synchronous form is ONE attempt; it must not ask rmSync to wait (that wait was ineffective).
   assert.equal(calls.length, 1)
   assert.equal(calls[0].path, snapshot.workDir)
   assert.equal(calls[0].options.recursive, true)
   assert.equal(calls[0].options.force, true)
-  assert.equal(calls[0].options.maxRetries, maxRetries, 'the exported window is the one used')
-  assert.equal(calls[0].options.retryDelay, retryDelay, 'the exported window is the one used')
+  assert.equal(calls[0].options.maxRetries, undefined, 'no reliance on the ineffective rmSync retry')
+  assert.equal(calls[0].options.retryDelay, undefined, 'no reliance on the ineffective rmSync retry')
   assert.equal(removed.ok, false)
   assert.equal(removed.kept, true)
   // THE ROOT, NOT THE COPY. The root is the unit this plugin created and the unit a human has to
@@ -679,6 +753,10 @@ test('the guarded delete uses the longer, bounded retry window and names the pat
   assert.equal(removed.workDir, snapshot.workDir, 'the copy path is still reported separately')
   assert.equal(removed.janitor, true, 'a live-handle failure is the janitor-eligible class')
   assert.match(removed.reason, /could not be removed/)
+  assert.match(removed.reason, /EPERM/, 'the code is still reported')
+  assert.match(removed.reason, /no path/, 'an error with no path says so instead of inventing one')
+  assert.equal(removed.failingPath, null, 'no failing path was reported by the seam')
+  assert.equal(removed.transient, true, 'EPERM is the transient busy-directory class')
   assert.ok(
     typeof removed.remedy === 'string' && removed.remedy.includes(snapshot.rootDir),
     'the report must carry a copy-paste command naming the root',
@@ -686,9 +764,9 @@ test('the guarded delete uses the longer, bounded retry window and names the pat
   assert.match(removed.remedy, /Remove-Item -LiteralPath/)
   assert.equal(existsSync(snapshot.workDir), true, 'the copy is still there for the human to delete')
 
-  // THE ROOT GETS THE SAME WINDOW, AND THAT IS A SEPARATE CALL. The 2026-11-01 re-review found
+  // THE ROOT IS A SEPARATE CALL. The 2026-11-01 re-review found
   // this unpinned: a throwing seam only ever reaches the copy call, so a change that reverted the
-  // ROOT call to the old 5 x 120 ms would have kept the suite green. Here the copy delete
+  // root delete into something else would have kept the suite green. Here the copy delete
   // SUCCEEDS and the seam records the second call, which removes the snapshot root.
   const rootCalls = []
   const secondSnapshot = createReviewSnapshot(project)
@@ -713,8 +791,8 @@ test('the guarded delete uses the longer, bounded retry window and names the pat
   assert.equal(rootCalls[0].path, secondSnapshot.workDir)
   assert.equal(rootCalls[1].path, secondSnapshot.rootDir, 'the second delete is the snapshot root')
   for (const call of rootCalls) {
-    assert.equal(call.options.maxRetries, maxRetries, 'the root uses the exported window too')
-    assert.equal(call.options.retryDelay, retryDelay, 'the root uses the exported window too')
+    assert.equal(call.options.maxRetries, undefined, 'the root does not rely on the rmSync retry either')
+    assert.equal(call.options.retryDelay, undefined, 'the root does not rely on the rmSync retry either')
   }
 })
 
@@ -1471,7 +1549,7 @@ test('the sweep refuses a root whose marker is not this plugin\u2019s snapshot',
   assert.match(swept.kept[0].reason, /does not name a dsh-workflow review snapshot/)
 })
 
-test('a failed removal is handed to the durable janitor, which can finish it later', t => {
+test('a failed removal is handed to the durable janitor, which can finish it later', async t => {
   const project = makeProject(t)
   const tempRoot = makeHolder(t, 'wf-iso-discard-temp-')
   const snapshot = createReviewSnapshot(project, { tempRoot })
@@ -1485,8 +1563,12 @@ test('a failed removal is handed to the durable janitor, which can finish it lat
     }
   })
 
-  const kept = discardReviewSnapshot(snapshot, {
+  // The seam keeps throwing EPERM; the injected schedule keeps this deterministic and fast.
+  // The async wrapper's own retry/attempt behaviour is covered by dedicated cases below.
+  const kept = await discardReviewSnapshot(snapshot, {
     statePath,
+    retryDelaysMs: [1, 1],
+    sleep: async () => {},
     rm() {
       throw Object.assign(new Error('EPERM: still held'), { code: 'EPERM' })
     },
@@ -1509,7 +1591,7 @@ test('a failed removal is handed to the durable janitor, which can finish it lat
   assert.equal(existsSync(snapshot.rootDir), false, 'the janitor completed what the review could not')
 })
 
-test('a guard REFUSAL is reported with the root and a command, but is never auto-swept', t => {
+test('a guard REFUSAL is reported with the root and a command, but is never auto-swept', async t => {
   const project = makeProject(t)
   const snapshot = createReviewSnapshot(project)
   assert.equal(snapshot.ok, true, snapshot.reason)
@@ -1525,7 +1607,7 @@ test('a guard REFUSAL is reported with the root and a command, but is never auto
   // A canary refusal is a security decision, not a held handle: it must not be registered for
   // automatic deletion, because the sweep cannot improve on "this root is not safe to delete".
   rmSync(join(snapshot.rootDir, SNAPSHOT_CANARY_NAME), { force: true })
-  const refused = discardReviewSnapshot(snapshot, { statePath })
+  const refused = await discardReviewSnapshot(snapshot, { statePath })
   assert.equal(refused.kept, true)
   assert.equal(refused.path, snapshot.rootDir)
   assert.equal(refused.janitor, undefined, 'a guard refusal is not janitor-eligible')
@@ -1554,7 +1636,7 @@ test('a contamination keep is evidence: it is never registered for the sweep', a
   assert.equal(existsSync(outcome.isolation.cleanup.path), true)
 })
 
-test('the in-process retry is bounded and stops as soon as the list is empty', t => {
+test('the in-process retry is bounded and stops as soon as the list is empty', async t => {
   t.after(() => stopCleanupRetry())
   const tempRoot = makeHolder(t, 'wf-iso-retry-temp-')
   const statePath = join(makeHolder(t, 'wf-iso-retry-state-'), 'pending.json')
@@ -1586,14 +1668,14 @@ test('the in-process retry is bounded and stops as soon as the list is empty', t
   assert.equal(SNAPSHOT_CLEANUP_RELEASE_GRACE_MS, 15_000, 'the shipped release grace is bounded and short')
   assert.equal(timers.length, 1)
 
-  timers[0].fn()
+  await timers[0].fn()
   assert.equal(controller.attempts, 1)
   assert.equal(existsSync(orphan), false, 'the retry swept the orphan it registered')
   assert.equal(controller.stopped, true, 'an empty list stops the retry')
   assert.equal(timers.length, 1, 'no further timer is scheduled')
 })
 
-test('the in-process retry gives up at the window instead of running forever', t => {
+test('the in-process retry gives up at the window instead of running forever', async t => {
   t.after(() => stopCleanupRetry())
   const tempRoot = makeHolder(t, 'wf-iso-retry-window-temp-')
   const statePath = join(makeHolder(t, 'wf-iso-retry-window-state-'), 'pending.json')
@@ -1620,12 +1702,12 @@ test('the in-process retry gives up at the window instead of running forever', t
   assert.equal(controller.started, true)
   assert.equal(ensureCleanupRetry({ statePath }).started, false, 'a second retry is never stacked')
 
-  timers[0].fn()
+  await timers[0].fn()
   assert.equal(controller.attempts, 1)
   assert.equal(controller.stopped, false, 'inside the window it keeps trying')
   assert.equal(timers.length, 2)
   now = 121
-  timers[1].fn()
+  await timers[1].fn()
   assert.equal(controller.attempts, 2)
   assert.equal(controller.stopped, true, 'the window is a hard bound')
   assert.equal(existsSync(held), true)
@@ -1798,7 +1880,7 @@ test('a sweep with no pending list never grows a state file', t => {
   assert.equal(existsSync(statePath), false, 'no failed delete means no durable state file')
 })
 
-test('the in-process retry has a hard attempt ceiling even when the clock never advances', t => {
+test('the in-process retry has a hard attempt ceiling even when the clock never advances', async t => {
   t.after(() => stopCleanupRetry())
   const tempRoot = makeHolder(t, 'wf-iso-retry-ceiling-temp-')
   const statePath = join(makeHolder(t, 'wf-iso-retry-ceiling-state-'), 'pending.json')
@@ -1826,7 +1908,7 @@ test('the in-process retry has a hard attempt ceiling even when the clock never 
   let fired = 0
   while (!controller.stopped && fired < 20) {
     assert.ok(timers[fired], 'a timer exists while the retry runs')
-    timers[fired].fn()
+    await timers[fired].fn()
     fired += 1
   }
   assert.equal(controller.stopped, true, 'the hard ceiling stops a frozen clock')
@@ -1881,4 +1963,1228 @@ test('a fractional cap keeps its exact byte limit while caps.maxMb is the config
     roots.push(quarter.rootDir)
     assert.equal(quarter.caps.maxMb, 0.25)
   }
+})
+
+// ---------------------------------------------------------------------------
+// 0.5.3: the OUTER retry (real waits independent of fs.rmSync maxRetries)
+// ---------------------------------------------------------------------------
+
+test('the outer retry waits between attempts and succeeds once the busy copy is released', async t => {
+  const project = makeProject(t)
+  const snapshot = createReviewSnapshot(project)
+  assert.equal(snapshot.ok, true, snapshot.reason)
+  t.after(() => {
+    try {
+      rmSync(snapshot.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  const statePath = join(makeHolder(t, 'wf-iso-outer-retry-state-'), 'pending.json')
+  const events = []
+  let workAttempts = 0
+  const result = await removeReviewSnapshotAsync(snapshot, {
+    retryDelaysMs: [10, 20, 40],
+    sleep: async ms => {
+      events.push(`wait:${ms}`)
+    },
+    rm: async (path, options) => {
+      if (path === snapshot.workDir) {
+        workAttempts += 1
+        events.push(`rm-work:${workAttempts}`)
+        if (workAttempts <= 2) {
+          throw Object.assign(new Error('EPERM: a child cwd is inside the copy'), {
+            code: 'EPERM',
+            path: join(snapshot.workDir, 'src'),
+          })
+        }
+      } else {
+        events.push('rm-root')
+      }
+      return rmAsync(path, options)
+    },
+  })
+  assert.equal(result.ok, true, result.reason)
+  assert.equal(result.removed, true)
+  assert.equal(result.attempts, 3, 'initial attempt + one retry per wait spent')
+  // EXACT SCHEDULE, AND A WAIT BETWEEN EVERY PAIR OF ATTEMPTS (no tight loop): two failures, two
+  // waits [10, 20]; the third attempt succeeds so the 40 ms slot is never spent.
+  assert.deepEqual(events, ['rm-work:1', 'wait:10', 'rm-work:2', 'wait:20', 'rm-work:3', 'rm-root'])
+  assert.equal(existsSync(snapshot.rootDir), false)
+  assert.equal(existsSync(statePath), false, 'a successful retry never registers a pending entry')
+})
+
+test('exhausted outer retries register the pending root and its reason carries the first failing path', async t => {
+  const project = makeProject(t)
+  const snapshot = createReviewSnapshot(project)
+  assert.equal(snapshot.ok, true, snapshot.reason)
+  t.after(() => {
+    try {
+      rmSync(snapshot.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  const statePath = join(makeHolder(t, 'wf-iso-outer-exhaust-state-'), 'pending.json')
+  const lockedPath = join(snapshot.workDir, 'src', 'a.js')
+  const waits = []
+  let calls = 0
+  const kept = await discardReviewSnapshot(snapshot, {
+    statePath,
+    retryDelaysMs: [10, 20, 30],
+    sleep: async ms => {
+      waits.push(ms)
+    },
+    rm: async () => {
+      calls += 1
+      throw Object.assign(new Error('EPERM: busy directory'), { code: 'EPERM', path: lockedPath })
+    },
+  })
+  assert.equal(kept.ok, false)
+  assert.equal(kept.kept, true)
+  assert.equal(kept.janitor, true)
+  assert.equal(kept.attempts, 4, 'one initial attempt + three waits = four attempts')
+  assert.deepEqual(waits, [10, 20, 30], 'each retry waits exactly its schedule slot')
+  assert.equal(calls, 4, 'no attempt without a wait in between')
+  assert.equal(existsSync(snapshot.rootDir), true, 'the root is kept for the janitor')
+  assert.equal(kept.failingPath, lockedPath)
+  assert.match(kept.reason, /EPERM/)
+  assert.ok(kept.reason.includes(lockedPath), 'the first failing path is in the reason')
+
+  const entries = readPendingSnapshots(statePath).entries
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].rootDir, snapshot.rootDir)
+  assert.equal(entries[0].attempts, 0, 'registration itself is not a counted sweep attempt')
+  assert.ok(entries[0].reason.includes(lockedPath))
+  assert.ok(entries[0].reason.length <= 300)
+  assert.doesNotMatch(entries[0].reason, /[\r\n]/)
+  const view = pendingSnapshotLeftovers({ statePath })
+  assert.ok(view.entries[0].lastReason.includes(lockedPath), 'status shows the path before the first sweep')
+
+  // A LATER SWEEP THAT KEEPS IT (its own reason is only the release grace or another EPERM) MUST
+  // STILL CARRY WHAT BLOCKED DELETION: the path must not be overwritten by a generic keep reason.
+  const swept = await sweepPendingSnapshotsAsync({
+    statePath,
+    now: afterReleaseGrace(),
+    rm: async () => {
+      throw Object.assign(new Error('EPERM busy'), { code: 'EPERM', path: lockedPath })
+    },
+    retryDelaysMs: [1],
+    sleep: async () => {},
+  })
+  assert.equal(swept.removed.length, 0)
+  assert.equal(swept.kept.length, 1)
+  assert.ok(swept.kept[0].reason.includes(lockedPath))
+  const afterSweep = readPendingSnapshots(statePath).entries[0]
+  assert.equal(afterSweep.attempts, 1)
+  assert.ok(afterSweep.lastReason.includes(lockedPath), 'the durable lastReason keeps the failing path')
+  assert.equal(pendingSnapshotLeftovers({ statePath }).entries[0].lastReason, afterSweep.lastReason)
+})
+
+test('a failing path is reported one line and bounded, and a missing path is reported honestly', async t => {
+  const project = makeProject(t)
+  const snapshot = createReviewSnapshot(project)
+  t.after(() => {
+    try {
+      rmSync(snapshot.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  const noPath = await removeReviewSnapshotAsync(snapshot, {
+    rm: async () => {
+      throw Object.assign(new Error('EPERM: busy'), { code: 'EPERM' })
+    },
+    retryDelaysMs: [],
+  })
+  assert.equal(noPath.ok, false)
+  assert.equal(noPath.attempts, 1, 'an empty schedule means one attempt and no waits')
+  assert.equal(noPath.failingPath, null)
+  assert.match(noPath.reason, /EPERM \(the error reported no path\)/)
+  assert.doesNotMatch(noPath.reason, /undefined/)
+
+  // A hostile/garbage path: newlines, NUL and 2000 chars must neither forge a line nor grow the
+  // durable record. `dest` is used when an error names its destination there instead of `path`.
+  const dirty = `C:/tmp/dsh-review-x/work/${'a'.repeat(2000)}\n\u0000forged=line\r\n`
+  const dirtyResult = await removeReviewSnapshotAsync(snapshot, {
+    rm: async () => {
+      throw Object.assign(new Error('EBUSY: busy'), { code: 'EBUSY', dest: dirty })
+    },
+    retryDelaysMs: [1],
+    sleep: async () => {},
+  })
+  assert.equal(dirtyResult.ok, false)
+  assert.equal(dirtyResult.attempts, 2, 'EBUSY is transient and spent the one retry')
+  assert.equal(dirtyResult.transient, true)
+  assert.ok(dirtyResult.reason.length <= 300, 'the reason is bounded')
+  assert.doesNotMatch(dirtyResult.reason, /[\r\n\u0000]/, 'no line separators or control characters survive')
+  assert.match(dirtyResult.reason, /EBUSY at C:\/tmp\/dsh-review-x\/work\/a+/)
+
+  const destOnly = await removeReviewSnapshotAsync(snapshot, {
+    rm: async () => {
+      throw Object.assign(new Error('ENOTEMPTY: busy'), {
+        code: 'ENOTEMPTY',
+        path: join(snapshot.rootDir, 'work-file'),
+        dest: join(snapshot.rootDir, 'dest-file'),
+      })
+    },
+    retryDelaysMs: [],
+  })
+  assert.equal(destOnly.failingPath, join(snapshot.rootDir, 'work-file'), 'path wins over dest when both exist')
+  assert.match(destOnly.reason, /ENOTEMPTY at /)
+})
+
+test('an abort during a retry wait stops without another attempt', async t => {
+  const project = makeProject(t)
+  const snapshot = createReviewSnapshot(project)
+  t.after(() => {
+    try {
+      rmSync(snapshot.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  const controller = new AbortController()
+  const waits = []
+  let calls = 0
+  // The sleep itself aborts the caller — the abort happens DURING the wait, and the test never
+  // waits for a wait that a mutant of the retry logic would not enter (which would hang).
+  const pending = removeReviewSnapshotAsync(snapshot, {
+    rm: async () => {
+      calls += 1
+      throw Object.assign(new Error('EPERM: busy'), { code: 'EPERM', path: snapshot.workDir })
+    },
+    retryDelaysMs: [50, 60, 70],
+    sleep: ms => {
+      waits.push(ms)
+      controller.abort()
+      return new Promise(() => {})
+    },
+    signal: controller.signal,
+  })
+  const result = await pending
+  assert.equal(result.ok, false)
+  assert.equal(result.kept, true)
+  assert.equal(result.canceled, true)
+  assert.equal(result.attempts, 1, 'aborting the wait does not start another attempt')
+  assert.equal(calls, 1)
+  assert.deepEqual(waits, [50], 'no later wait is scheduled')
+})
+
+test('guard refusals and non-transient fs errors are never retried', async t => {
+  const project = makeProject(t)
+  const withLink = createReviewSnapshot(project)
+  const planted = join(withLink.workDir, 'planted-link')
+  symlinkSync(project, planted, 'junction')
+  t.after(() => {
+    try {
+      rmdirSync(planted)
+    } catch {
+      // already gone
+    }
+    try {
+      rmSync(withLink.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  let linkCalls = 0
+  const linkWaits = []
+  const refusedLink = await removeReviewSnapshotAsync(withLink, {
+    rm: async () => {
+      linkCalls += 1
+    },
+    retryDelaysMs: [5, 5, 5],
+    sleep: async ms => {
+      linkWaits.push(ms)
+    },
+  })
+  assert.equal(refusedLink.ok, false)
+  assert.equal(refusedLink.janitor, undefined, 'a guard refusal is never janitor-eligible')
+  assert.equal(refusedLink.attempts, 1)
+  assert.equal(linkCalls, 0, 'the refusal happens before any delete')
+  assert.deepEqual(linkWaits, [], 'a guard refusal spends no wait')
+  assert.match(refusedLink.reason, /link/)
+
+  const noCanary = createReviewSnapshot(project)
+  rmSync(join(noCanary.rootDir, SNAPSHOT_CANARY_NAME), { force: true })
+  t.after(() => {
+    try {
+      rmSync(noCanary.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  let canaryCalls = 0
+  const canaryWaits = []
+  const refusedCanary = await removeReviewSnapshotAsync(noCanary, {
+    rm: async () => {
+      canaryCalls += 1
+    },
+    retryDelaysMs: [5, 5],
+    sleep: async ms => {
+      canaryWaits.push(ms)
+    },
+  })
+  assert.equal(refusedCanary.ok, false)
+  assert.equal(refusedCanary.janitor, undefined)
+  assert.equal(canaryCalls, 0)
+  assert.deepEqual(canaryWaits, [])
+  assert.match(refusedCanary.reason, /canary/)
+
+  // EACCES is a real permission refusal, not a busy directory: not retried by the outer schedule.
+  // It is still kept for the janitor (a later sweep may try again), like any other failed delete.
+  const denied = createReviewSnapshot(project)
+  t.after(() => {
+    try {
+      rmSync(denied.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  let deniedCalls = 0
+  const deniedWaits = []
+  const deniedResult = await removeReviewSnapshotAsync(denied, {
+    rm: async () => {
+      deniedCalls += 1
+      throw Object.assign(new Error('EACCES'), { code: 'EACCES', path: denied.workDir })
+    },
+    retryDelaysMs: [5, 5],
+    sleep: async ms => {
+      deniedWaits.push(ms)
+    },
+  })
+  assert.equal(deniedResult.ok, false)
+  assert.equal(deniedResult.kept, true)
+  assert.equal(deniedResult.janitor, true)
+  assert.equal(deniedResult.transient, false)
+  assert.equal(deniedCalls, 1)
+  assert.deepEqual(deniedWaits, [])
+})
+
+test('every retry re-runs the guards: a link planted during the wait blocks the next delete', async t => {
+  const project = makeProject(t)
+  const snapshot = createReviewSnapshot(project)
+  const planted = join(snapshot.workDir, 'planted-during-wait')
+  t.after(() => {
+    try {
+      rmdirSync(planted)
+    } catch {
+      // already gone
+    }
+    try {
+      rmSync(snapshot.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  let calls = 0
+  let plantedOnce = false
+  const waits = []
+  const result = await removeReviewSnapshotAsync(snapshot, {
+    retryDelaysMs: [5, 5, 5],
+    sleep: async ms => {
+      waits.push(ms)
+      if (!plantedOnce) {
+        plantedOnce = true
+        symlinkSync(project, planted, 'junction')
+      }
+    },
+    rm: async () => {
+      calls += 1
+      throw Object.assign(new Error('EPERM: busy'), { code: 'EPERM', path: snapshot.workDir })
+    },
+  })
+  assert.equal(calls, 1, 'the second attempt refuses before calling rm again')
+  assert.deepEqual(waits, [5], 'no further waits after the guard refuses')
+  assert.equal(result.ok, false)
+  assert.equal(result.janitor, undefined, 'a guard refusal on a retry is not registered')
+  assert.equal(result.attempts, 2, 'the refused re-check is still an attempt')
+  assert.match(result.reason, /link/)
+  assert.equal(existsSync(join(project, 'src', 'a.js')), true, 'the project is untouched')
+  assert.equal(existsSync(snapshot.workDir), true, 'the copy is left in place for inspection')
+})
+
+test('a root delete held after the copy is gone is retried, and its failing path is reported', async t => {
+  const project = makeProject(t)
+  const snapshot = createReviewSnapshot(project)
+  t.after(() => {
+    try {
+      rmSync(snapshot.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  let rootAttempts = 0
+  const waits = []
+  const result = await removeReviewSnapshotAsync(snapshot, {
+    retryDelaysMs: [7, 9],
+    sleep: async ms => {
+      waits.push(ms)
+    },
+    rm: async (path, options) => {
+      if (path === snapshot.rootDir) {
+        rootAttempts += 1
+        if (rootAttempts === 1) {
+          throw Object.assign(new Error('EBUSY: root held'), { code: 'EBUSY', path: snapshot.rootDir })
+        }
+      }
+      return rmAsync(path, options)
+    },
+  })
+  assert.equal(result.ok, true, result.reason)
+  assert.equal(result.attempts, 2, 'the root failure was retried after the wait')
+  assert.deepEqual(waits, [7])
+  assert.equal(existsSync(snapshot.rootDir), false)
+
+  const second = createReviewSnapshot(project)
+  t.after(() => {
+    try {
+      rmSync(second.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  const failed = await removeReviewSnapshotAsync(second, {
+    retryDelaysMs: [3],
+    sleep: async () => {},
+    rm: async (path, options) => {
+      if (path === second.rootDir) {
+        throw Object.assign(new Error('EPERM: root busy'), { code: 'EPERM', path: second.rootDir })
+      }
+      return rmAsync(path, options)
+    },
+  })
+  assert.equal(failed.ok, false)
+  assert.equal(failed.kept, true)
+  assert.equal(failed.janitor, true)
+  assert.equal(failed.attempts, 2)
+  assert.match(failed.reason, /snapshot root could not be removed/)
+  assert.ok(failed.reason.includes(second.rootDir))
+})
+
+test('REAL Windows regression: a child whose cwd is inside the copy makes cleanup wait, then succeed', async t => {
+  if (process.platform !== 'win32') {
+    t.skip('the cwd-occupancy EPERM is a Windows property of the directory remove')
+    return
+  }
+  const project = makeProject(t)
+  const snapshot = createReviewSnapshot(project)
+  assert.equal(snapshot.ok, true, snapshot.reason)
+  t.after(() => {
+    try {
+      rmSync(snapshot.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  // The helper writes a ready marker from INSIDE the disposable copy, then lives 1.5 s with its
+  // CURRENT WORKING DIRECTORY still inside it and exits by itself (never killed, no pipe: stdio
+  // is 'ignore' so the sandbox allows it). Waiting for the marker removes the startup race: the
+  // cleanup is guaranteed to start while the helper is alive with its cwd inside the copy.
+  const inside = join(snapshot.workDir, 'src')
+  const readyPath = join(inside, 'wf-helper-ready.txt')
+  const helper = spawn(
+    process.execPath,
+    [
+      '-e',
+      "require('node:fs').writeFileSync('wf-helper-ready.txt', 'ready'); setTimeout(() => process.exit(0), 1500)",
+    ],
+    {
+      cwd: inside,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    },
+  )
+  helper.unref()
+  t.after(() => {
+    // Only our own helper, and only if it has not exited on its own yet.
+    try {
+      if (helper.exitCode === null && helper.signalCode === null) helper.kill()
+    } catch {
+      // already gone
+    }
+  })
+  const readyDeadline = Date.now() + 5_000
+  while (!existsSync(readyPath) && Date.now() < readyDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(existsSync(readyPath), true, 'the helper is alive with its cwd inside the copy')
+  const startedAt = Date.now()
+  // Delays 250/500/1000/2000/4000 ms: the 1.5 s helper leaves during the third wait, so no exact
+  // attempt count is assumed — only that a bounded retry succeeded, with no user action.
+  const result = await removeReviewSnapshotAsync(snapshot, {
+    retryDelaysMs: [250, 500, 1000, 2000, 4000],
+  })
+  assert.equal(result.ok, true, `the retry must reclaim the copy: ${result.reason ?? ''}`)
+  assert.equal(result.removed, true)
+  assert.ok(result.attempts >= 2, 'the first attempt really failed while the helper held the cwd')
+  assert.ok(result.attempts <= 6, 'the shipped bounded attempt ceiling')
+  assert.equal(existsSync(snapshot.rootDir), false, 'the snapshot root is gone after the helper exits')
+  assert.ok(Date.now() - startedAt >= 1_000, 'the outer retry really waited for the child instead of tight-looping')
+})
+
+// ---------------------------------------------------------------------------
+// 0.5.3: async sweep, single-flight lock, background controller, deferred mount
+// ---------------------------------------------------------------------------
+
+test('async sweeps run one item at a time under the single-flight lock', async t => {
+  const tempRoot = makeHolder(t, 'wf-iso-async-sweep-temp-')
+  const statePath = join(makeHolder(t, 'wf-iso-async-sweep-state-'), 'pending.json')
+  const a = makeSweepableSnapshot(t, tempRoot)
+  const b = makeSweepableSnapshot(t, tempRoot)
+  registerPendingSnapshotCleanup({ rootDir: a }, { statePath })
+  registerPendingSnapshotCleanup({ rootDir: b }, { statePath })
+  let active = 0
+  let maxActive = 0
+  let rmCalls = 0
+  const slowRm = async (path, options) => {
+    active += 1
+    maxActive = Math.max(maxActive, active)
+    rmCalls += 1
+    try {
+      await new Promise(resolve => setTimeout(resolve, 15))
+      return await rmAsync(path, options)
+    } finally {
+      active -= 1
+    }
+  }
+  const now = afterReleaseGrace()
+  const [first, second] = await Promise.all([
+    sweepPendingSnapshotsAsync({ statePath, tempRoot, now, rm: slowRm }),
+    sweepPendingSnapshotsAsync({ statePath, tempRoot, now, rm: slowRm }),
+  ])
+  assert.equal(maxActive, 1, 'never two deletions at once, within a sweep or across overlapping sweeps')
+  assert.equal(first.removed.length + second.removed.length, 2)
+  assert.equal(first.checked + second.checked, 2, 'the second sweep sees the list the first left')
+  assert.equal(rmCalls, 4, 'each root is removed through the work delete and the root delete, exactly once')
+  assert.equal(existsSync(a), false)
+  assert.equal(existsSync(b), false)
+  assert.equal(readPendingSnapshots(statePath).entries.length, 0)
+})
+
+test('a review registration during a sweep is not lost under the sweep write', async t => {
+  const tempRoot = makeHolder(t, 'wf-iso-lost-temp-')
+  const statePath = join(makeHolder(t, 'wf-iso-lost-state-'), 'pending.json')
+  const old = makeSweepableSnapshot(t, tempRoot)
+  registerPendingSnapshotCleanup({ rootDir: old }, { statePath })
+  const project = makeProject(t)
+  const fresh = createReviewSnapshot(project, { tempRoot })
+  assert.equal(fresh.ok, true, fresh.reason)
+  t.after(() => {
+    try {
+      rmSync(fresh.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+
+  let releaseSweep
+  let sweepInside
+  const sweepEntered = new Promise(resolve => {
+    sweepInside = resolve
+  })
+  const sweep = sweepPendingSnapshotsAsync({
+    statePath,
+    tempRoot,
+    now: afterReleaseGrace(),
+    rm: async (path, options) => {
+      if (path === old) {
+        sweepInside()
+        await new Promise(resolve => {
+          releaseSweep = resolve
+        })
+      }
+      return rmAsync(path, options)
+    },
+  })
+  await sweepEntered
+  // While the sweep holds the lock and awaits its delete, a review's cleanup exhausts its retries
+  // and registers the fresh root. Registration waits for the lock, so the sweep cannot write a
+  // stale list over it.
+  const discarding = discardReviewSnapshot(fresh, {
+    statePath,
+    tempRoot,
+    rm: async () => {
+      throw Object.assign(new Error('EPERM busy'), { code: 'EPERM', path: fresh.workDir })
+    },
+    retryDelaysMs: [1],
+    sleep: async () => {},
+  })
+  // Let the discard finish its removal and queue its registration behind the lock, then release.
+  await new Promise(resolve => setTimeout(resolve, 30))
+  releaseSweep()
+  const [swept, discarded] = await Promise.all([sweep, discarding])
+  assert.equal(swept.removed.length, 1)
+  assert.equal(discarded.kept, true)
+  assert.equal(discarded.pending.ok, true)
+  const remaining = readPendingSnapshots(statePath).entries
+  assert.equal(remaining.length, 1, 'the new registration survives the older sweep write')
+  assert.equal(remaining[0].rootDir, fresh.rootDir)
+})
+
+test('an aborted async sweep leaves the pending entry untouched for the next run', async t => {
+  const tempRoot = makeHolder(t, 'wf-iso-abort-sweep-temp-')
+  const statePath = join(makeHolder(t, 'wf-iso-abort-sweep-state-'), 'pending.json')
+  const held = makeSweepableSnapshot(t, tempRoot)
+  registerPendingSnapshotCleanup({ rootDir: held }, { statePath })
+  const before = readFileSync(statePath, 'utf8')
+
+  const preAborted = new AbortController()
+  preAborted.abort()
+  let preCalls = 0
+  const skipped = await sweepPendingSnapshotsAsync({
+    statePath,
+    tempRoot,
+    now: afterReleaseGrace(),
+    signal: preAborted.signal,
+    rm: async () => {
+      preCalls += 1
+    },
+  })
+  assert.equal(skipped.aborted, true)
+  assert.equal(preCalls, 0, 'an already-aborted sweep touches nothing')
+  assert.deepEqual(skipped.removed, [])
+  assert.equal(readFileSync(statePath, 'utf8'), before, 'the durable list is not rewritten')
+
+  const controller = new AbortController()
+  const waits = []
+  let rmCalls = 0
+  const sweeping = sweepPendingSnapshotsAsync({
+    statePath,
+    tempRoot,
+    now: afterReleaseGrace(),
+    retryDelaysMs: [50, 10, 10],
+    sleep: ms => {
+      waits.push(ms)
+      controller.abort()
+      return new Promise(() => {})
+    },
+    rm: async () => {
+      rmCalls += 1
+      throw Object.assign(new Error('EPERM busy'), { code: 'EPERM', path: held })
+    },
+    signal: controller.signal,
+  })
+  const result = await sweeping
+  assert.equal(result.aborted, true)
+  assert.deepEqual(result.removed, [])
+  assert.equal(rmCalls, 1, 'aborting the wait stops before another attempt')
+  assert.deepEqual(waits, [50])
+  assert.equal(existsSync(held), true)
+  assert.equal(readFileSync(statePath, 'utf8'), before, 'the entry is left exactly as it was')
+})
+
+test('an async sweep with nothing pending never creates the state file', async t => {
+  const dir = makeHolder(t, 'wf-iso-async-nostate-')
+  const statePath = join(dir, 'pending.json')
+  const swept = await sweepPendingSnapshotsAsync({ statePath, tempRoot: dir, now: Date.now() })
+  assert.deepEqual(swept.kept, [])
+  assert.equal(swept.checked, 0)
+  assert.equal(existsSync(statePath), false, 'no failed delete means no durable state file')
+})
+
+test('the async sweep stops between items when the controller window has expired', async t => {
+  const tempRoot = makeHolder(t, 'wf-iso-window-temp-')
+  const statePath = join(makeHolder(t, 'wf-iso-window-state-'), 'pending.json')
+  const first = makeSweepableSnapshot(t, tempRoot)
+  const second = makeSweepableSnapshot(t, tempRoot)
+  registerPendingSnapshotCleanup({ rootDir: first }, { statePath })
+  registerPendingSnapshotCleanup({ rootDir: second }, { statePath })
+  let rmCalls = 0
+  const swept = await sweepPendingSnapshotsAsync({
+    statePath,
+    tempRoot,
+    now: afterReleaseGrace(),
+    rm: async (path, options) => {
+      rmCalls += 1
+      return rmAsync(path, options)
+    },
+    // The window expires while the FIRST root is being removed (two rm calls: work + root).
+    shouldStop: () => rmCalls >= 2,
+  })
+  assert.equal(swept.aborted, true)
+  assert.deepEqual(swept.removed, [first])
+  assert.equal(swept.kept.length, 1)
+  assert.match(swept.kept[0].reason, /cleanup window ended/)
+  assert.equal(existsSync(first), false)
+  assert.equal(existsSync(second), true, 'the unattempted root is untouched')
+  const remaining = readPendingSnapshots(statePath).entries
+  assert.equal(remaining.length, 1)
+  assert.equal(remaining[0].rootDir, second)
+  assert.equal(remaining[0].attempts, 0, 'no attempt is spent on an entry the window skipped')
+})
+
+test('the startup scheduler defers the first sweep with an unref timer and cancels it on stop', async t => {
+  t.after(() => stopCleanupRetry())
+  const tempRoot = makeHolder(t, 'wf-iso-startup-temp-')
+  const statePath = join(makeHolder(t, 'wf-iso-startup-state-'), 'pending.json')
+  const orphan = makeSweepableSnapshot(t, tempRoot)
+  registerPendingSnapshotCleanup({ rootDir: orphan }, { statePath })
+  const timers = []
+  const controller = scheduleStartupSnapshotCleanup({
+    statePath,
+    tempRoot,
+    releaseGraceMs: 0,
+    setTimeout: (fn, ms) => {
+      const handle = {
+        fn,
+        ms,
+        cleared: false,
+        unrefCalled: false,
+        unref() {
+          this.unrefCalled = true
+        },
+      }
+      timers.push(handle)
+      return handle
+    },
+    clearTimeout: handle => {
+      handle.cleared = true
+    },
+    now: () => Date.now(),
+  })
+  assert.equal(controller.started, true)
+  assert.equal(controller.firstDelayMs, SNAPSHOT_CLEANUP_STARTUP_DELAY_MS)
+  assert.equal(SNAPSHOT_CLEANUP_STARTUP_DELAY_MS, 5_000, 'the shipped startup delay')
+  assert.equal(timers.length, 1)
+  assert.equal(timers[0].ms, 5_000, 'the first sweep is deferred, not run at mount')
+  assert.equal(timers[0].unrefCalled, true, 'the timer never holds the process open')
+  assert.equal(existsSync(orphan), true, 'nothing was deleted synchronously')
+  assert.equal(readPendingSnapshots(statePath).entries[0].attempts, 0, 'no sweep ran yet')
+  controller.stop()
+  assert.equal(controller.stopped, true)
+  assert.equal(timers[0].cleared, true, 'the disposer clears the deferred timer')
+  // Even a timer that fires after being cleared must do nothing.
+  await timers[0].fn()
+  assert.equal(existsSync(orphan), true)
+  assert.equal(readPendingSnapshots(statePath).entries[0].attempts, 0)
+  assert.equal(ensureCleanupRetry({ statePath }).started, true, 'the stopped controller released the global reference')
+  stopCleanupRetry()
+})
+
+test('the background controller removes pending roots sequentially and stops when the list empties', async t => {
+  t.after(() => stopCleanupRetry())
+  const tempRoot = makeHolder(t, 'wf-iso-bg-temp-')
+  const statePath = join(makeHolder(t, 'wf-iso-bg-state-'), 'pending.json')
+  const a = makeSweepableSnapshot(t, tempRoot)
+  const b = makeSweepableSnapshot(t, tempRoot)
+  registerPendingSnapshotCleanup({ rootDir: a }, { statePath })
+  registerPendingSnapshotCleanup({ rootDir: b }, { statePath })
+  let active = 0
+  let maxActive = 0
+  const timers = []
+  const controller = ensureCleanupRetry({
+    statePath,
+    tempRoot,
+    intervalMs: 30,
+    windowMs: 120,
+    releaseGraceMs: 0,
+    rm: async (path, options) => {
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      try {
+        await new Promise(resolve => setTimeout(resolve, 10))
+        return await rmAsync(path, options)
+      } finally {
+        active -= 1
+      }
+    },
+    setTimeout: (fn, ms) => {
+      const handle = { fn, ms, unref() {} }
+      timers.push(handle)
+      return handle
+    },
+    clearTimeout: () => {},
+    now: () => Date.now(),
+  })
+  assert.equal(timers.length, 1)
+  await timers[0].fn()
+  assert.equal(maxActive, 1, 'the controller never deletes two things at once')
+  assert.equal(existsSync(a), false)
+  assert.equal(existsSync(b), false)
+  assert.equal(controller.stopped, true, 'an empty list stops the controller')
+  assert.equal(timers.length, 1, 'no further timer is scheduled')
+  assert.equal(readPendingSnapshots(statePath).entries.length, 0)
+})
+
+test('unload stops the controller and aborts an in-flight retry wait without spending another attempt', async t => {
+  t.after(() => stopCleanupRetry())
+  const tempRoot = makeHolder(t, 'wf-iso-unload-temp-')
+  const statePath = join(makeHolder(t, 'wf-iso-unload-state-'), 'pending.json')
+  const held = makeSweepableSnapshot(t, tempRoot)
+  registerPendingSnapshotCleanup({ rootDir: held }, { statePath })
+  const timers = []
+  let rmCalls = 0
+  const waits = []
+  const controller = ensureCleanupRetry({
+    statePath,
+    tempRoot,
+    intervalMs: 30,
+    windowMs: 120,
+    releaseGraceMs: 0,
+    retryDelaysMs: [50, 10, 10],
+    sleep: ms => {
+      waits.push(ms)
+      // Unload arrives DURING the retry wait; the test never waits for a wait that a mutant of
+      // the retry logic would not enter (which would hang) — it fails its assertions instead.
+      controller.stop()
+      return new Promise(() => {})
+    },
+    rm: async () => {
+      rmCalls += 1
+      throw Object.assign(new Error('EPERM busy'), { code: 'EPERM', path: held })
+    },
+    setTimeout: (fn, ms) => {
+      const handle = { fn, ms, unref() {} }
+      timers.push(handle)
+      return handle
+    },
+    clearTimeout: () => {},
+    now: () => Date.now(),
+  })
+  const tick = timers[0].fn()
+  await tick
+  assert.deepEqual(waits, [50])
+  assert.equal(controller.stopped, true)
+  assert.equal(rmCalls, 1, 'no attempt after unload')
+  assert.equal(timers.length, 1, 'unload schedules no further timer')
+  assert.equal(existsSync(held), true)
+  const entry = readPendingSnapshots(statePath).entries[0]
+  assert.equal(entry.attempts, 0, 'an aborted wait is not counted as an exhausted keep')
+  assert.equal(entry.lastReason, null)
+})
+
+test('a registration that lands during an empty sweep is picked up instead of stranded', async t => {
+  t.after(() => stopCleanupRetry())
+  const tempRoot = makeHolder(t, 'wf-iso-recheck-temp-')
+  const statePath = join(makeHolder(t, 'wf-iso-recheck-state-'), 'pending.json')
+  const orphan = makeSweepableSnapshot(t, tempRoot)
+  const timers = []
+  let registered = false
+  const controller = ensureCleanupRetry({
+    statePath,
+    tempRoot,
+    intervalMs: 30,
+    windowMs: 120,
+    releaseGraceMs: 0,
+    setTimeout: (fn, ms) => {
+      const handle = { fn, ms, unref() {} }
+      timers.push(handle)
+      return handle
+    },
+    clearTimeout: () => {},
+    now: () => Date.now(),
+    onSweep: swept => {
+      // Simulate the review's registration arriving while the empty sweep was in flight.
+      if (!registered && swept.checked === 0) {
+        registered = true
+        registerPendingSnapshotCleanup({ rootDir: orphan }, { statePath })
+      }
+    },
+  })
+  await timers[0].fn()
+  assert.equal(controller.stopped, false, 'the new obligation keeps the controller alive')
+  assert.equal(timers.length, 2, 'another sweep is scheduled')
+  await timers[1].fn()
+  assert.equal(existsSync(orphan), false)
+  assert.equal(controller.stopped, true)
+})
+
+// ---------------------------------------------------------------------------
+// 0.5.3: mount is non-blocking, logs when cleanup runs, and unload cancels the timer
+// ---------------------------------------------------------------------------
+
+/** Minimal Cordis-shaped context for `applyCore`: records effects, logs, and a prompt service. */
+function makeMountCtx() {
+  const effects = []
+  const logs = []
+  const ctx = {
+    logger: {
+      info: message => logs.push(`info:${message}`),
+      warn: message => logs.push(`warn:${message}`),
+      error: message => logs.push(`error:${message}`),
+    },
+    get: () => undefined,
+    on: () => () => {},
+    effect: (fn, label) => {
+      const dispose = fn()
+      const record = { label, dispose: typeof dispose === 'function' ? dispose : () => {} }
+      effects.push(record)
+      return dispose
+    },
+    inject: (_names, fn) => {
+      fn(ctx)
+    },
+    systemPrompt: { section: () => () => {} },
+  }
+  return { ctx, effects, logs }
+}
+
+test('applyCore mount schedules startup cleanup and never sweeps synchronously', t => {
+  t.after(() => stopCleanupRetry())
+  const project = makeProject(t)
+  const snapshot = createReviewSnapshot(project)
+  assert.equal(snapshot.ok, true, snapshot.reason)
+  t.after(() => {
+    try {
+      rmSync(snapshot.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  const statePath = join(makeHolder(t, 'wf-iso-mount-state-'), 'pending.json')
+  registerPendingSnapshotCleanup({ rootDir: snapshot.rootDir, projectDir: project }, { statePath })
+  const timers = []
+  const { ctx, effects, logs } = makeMountCtx()
+  applyCore(ctx, {}, {
+    cleanup: {
+      statePath,
+      releaseGraceMs: 0,
+      setTimeout: (fn, ms) => {
+        const handle = {
+          fn,
+          ms,
+          cleared: false,
+          unrefCalled: false,
+          unref() {
+            this.unrefCalled = true
+          },
+        }
+        timers.push(handle)
+        return handle
+      },
+      clearTimeout: handle => {
+        handle.cleared = true
+      },
+      now: () => Date.now(),
+    },
+  })
+  assert.equal(timers.length, 1, 'mount schedules exactly one deferred timer')
+  assert.equal(timers[0].ms, SNAPSHOT_CLEANUP_STARTUP_DELAY_MS, 'the first sweep is deferred')
+  assert.equal(timers[0].unrefCalled, true, 'the timer never holds the host open')
+  assert.equal(existsSync(snapshot.rootDir), true, 'mount did not delete the pending snapshot synchronously')
+  assert.equal(readPendingSnapshots(statePath).entries[0].attempts, 0, 'mount did not sweep')
+  assert.equal(
+    logs.some(line => line.includes('reviewer snapshot cleanup:')),
+    false,
+    'no cleanup report is logged at mount; it is logged when the sweep runs',
+  )
+  const effect = effects.find(entry => entry.label === 'dsh-workflow: reviewer snapshot cleanup timer')
+  assert.ok(effect, 'the controller is cancelled through ctx.effect on unload')
+  effect.dispose()
+  assert.equal(timers[0].cleared, true, 'unload clears the deferred timer')
+  assert.equal(
+    ensureCleanupRetry({ statePath }).started,
+    true,
+    'the disposer stopped the controller and cleared the global reference',
+  )
+  stopCleanupRetry()
+})
+
+test('the deferred startup sweep removes the pending snapshot and reports through the logger', async t => {
+  t.after(() => stopCleanupRetry())
+  const project = makeProject(t)
+  const snapshot = createReviewSnapshot(project)
+  assert.equal(snapshot.ok, true, snapshot.reason)
+  t.after(() => {
+    try {
+      rmSync(snapshot.rootDir, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+  })
+  const statePath = join(makeHolder(t, 'wf-iso-mount2-state-'), 'pending.json')
+  registerPendingSnapshotCleanup({ rootDir: snapshot.rootDir, projectDir: project }, { statePath })
+  const timers = []
+  const { ctx, logs } = makeMountCtx()
+  applyCore(ctx, {}, {
+    cleanup: {
+      statePath,
+      releaseGraceMs: 0,
+      retryDelaysMs: [5],
+      setTimeout: (fn, ms) => {
+        const handle = { fn, ms, unref() {} }
+        timers.push(handle)
+        return handle
+      },
+      clearTimeout: () => {},
+      now: () => Date.now(),
+    },
+  })
+  assert.equal(existsSync(snapshot.rootDir), true, 'still present right after mount')
+  await timers[0].fn()
+  assert.equal(existsSync(snapshot.rootDir), false, 'the deferred sweep removed the snapshot')
+  assert.equal(readPendingSnapshots(statePath).entries.length, 0)
+  assert.ok(
+    logs.some(line => line.includes('reviewer snapshot cleanup: 1 removed')),
+    `the cleanup result was logged: ${logs.join(' | ')}`,
+  )
+  stopCleanupRetry()
+})
+
+test('the review path awaits async cleanup and still registers a pending root after exhaustion', async t => {
+  t.after(() => stopCleanupRetry())
+  const project = makeProject(t)
+  const statePath = join(makeHolder(t, 'wf-iso-review-exhaust-state-'), 'pending.json')
+  const { service } = reviewerThat()
+  let lockedPath = null
+  const outcome = await runReviewWithCleanup(t, {
+    feature: 'a change',
+    parent: { id: 'parent-1' },
+    subagents: service,
+    workspaceDir: project,
+    isolation: {
+      statePath,
+      cleanupRetry: {
+        retryDelaysMs: [1, 1],
+        sleep: async () => {},
+        rm: async path => {
+          lockedPath = lockedPath ?? path
+          throw Object.assign(new Error('EPERM: busy'), { code: 'EPERM', path })
+        },
+      },
+    },
+    config: { bar: 8 },
+  })
+  assert.equal(outcome.status, 'reviewed', outcome.reason)
+  assert.equal(outcome.passed, true)
+  assert.equal(outcome.isolation.cleanup.ok, false)
+  assert.equal(outcome.isolation.cleanup.kept, true)
+  assert.equal(outcome.isolation.cleanup.janitor, true)
+  assert.equal(outcome.isolation.cleanup.attempts, 3, 'initial attempt + the two injected retries')
+  assert.equal(outcome.isolation.cleanup.pending.ok, true)
+  const entries = readPendingSnapshots(statePath).entries
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].rootDir, outcome.isolation.cleanup.path)
+  assert.ok(entries[0].reason.includes(lockedPath), 'the pending reason names the failing path')
+  assert.match(entries[0].reason, /EPERM/)
+  assert.equal(existsSync(outcome.isolation.cleanup.path), true, 'the root is kept for the janitor')
+  // The review-path failure also started the bounded janitor; it is stopped by t.after.
+})
+
+// ---------------------------------------------------------------------------
+// round 1 review findings: cancellation, bounded pre-sweep, unload of a review-started janitor
+// ---------------------------------------------------------------------------
+
+test('a cancelled sweep does not wait behind a long-running cleanup lock', async t => {
+  const tempRoot = makeHolder(t, 'wf-iso-lock-abort-temp-')
+  const statePath = join(makeHolder(t, 'wf-iso-lock-abort-state-'), 'pending.json')
+  const old = makeSweepableSnapshot(t, tempRoot)
+  registerPendingSnapshotCleanup({ rootDir: old }, { statePath })
+  let releaseHolder
+  let holderInside
+  const holderEntered = new Promise(resolve => {
+    holderInside = resolve
+  })
+  let firstRm = true
+  const holder = sweepPendingSnapshotsAsync({
+    statePath,
+    tempRoot,
+    now: afterReleaseGrace(),
+    rm: async (path, options) => {
+      if (firstRm) {
+        firstRm = false
+        holderInside()
+        await new Promise(resolve => {
+          releaseHolder = resolve
+        })
+      }
+      return rmAsync(path, options)
+    },
+  })
+  await holderEntered
+  const controller = new AbortController()
+  const queued = sweepPendingSnapshotsAsync({
+    statePath,
+    tempRoot,
+    now: afterReleaseGrace(),
+    signal: controller.signal,
+  })
+  controller.abort()
+  const raced = await Promise.race([
+    queued.then(value => ({ value })),
+    new Promise(resolve => setTimeout(() => resolve({ timeout: true }), 500)),
+  ])
+  releaseHolder()
+  const holderResult = await holder
+  assert.equal(raced.timeout, undefined, 'the cancelled sweep returned while the lock was still held')
+  assert.equal(raced.value.aborted, true)
+  assert.equal(raced.value.skipped, true, 'the queued task never ran')
+  assert.equal(raced.value.checked, 0)
+  assert.equal(holderResult.removed.length, 1, 'the holder completes its own sweep normally')
+  assert.equal(existsSync(old), false)
+  assert.equal(readPendingSnapshots(statePath).entries.length, 0)
+})
+
+test('a cancellation during the awaited pre-sweep creates no snapshot and starts no reviewer', async t => {
+  t.after(() => stopCleanupRetry())
+  const project = makeProject(t)
+  const tempRoot = makeHolder(t, 'wf-iso-presweep-temp-')
+  const statePath = join(makeHolder(t, 'wf-iso-presweep-state-'), 'pending.json')
+  const held = makeSweepableSnapshot(t, tempRoot)
+  registerPendingSnapshotCleanup(
+    { rootDir: held },
+    { statePath, releasedAt: new Date(Date.now() - 60_000).toISOString() },
+  )
+  const { calls, service } = reviewerThat()
+  const controller = new AbortController()
+  // Abort once the sweep has actually STARTED its removal (the first rm call), not when it enters
+  // its retry sleep: a mutant that removes the retry would otherwise never reach the sleep and
+  // hang the test instead of failing it.
+  let enteredRm
+  const rmEntered = new Promise(resolve => {
+    enteredRm = resolve
+  })
+  const reviewPromise = runReview({
+    feature: 'a change',
+    parent: { id: 'parent-1' },
+    subagents: service,
+    workspaceDir: project,
+    signal: controller.signal,
+    isolation: {
+      tempRoot,
+      statePath,
+      preReviewSweep: {
+        retryDelaysMs: [50, 50, 50],
+        sleep: () => new Promise(() => {}),
+        rm: async () => {
+          enteredRm()
+          throw Object.assign(new Error('EPERM busy'), { code: 'EPERM', path: held })
+        },
+      },
+    },
+    config: { bar: 8 },
+  })
+  await rmEntered
+  controller.abort()
+  const outcome = await reviewPromise
+  assert.equal(outcome.status, 'incomplete')
+  assert.match(outcome.reason, /cancelled before a reviewer child started/)
+  assert.equal(calls.started, 0, 'no reviewer child was started with an aborted signal')
+  assert.equal(outcome.attempts, 0, 'a cancellation is not a counted attempt')
+  assert.equal(outcome.isolation, undefined, 'no snapshot was created after the cancellation')
+  assert.equal(existsSync(held), true)
+  const entry = readPendingSnapshots(statePath).entries[0]
+  assert.equal(entry.attempts, 0, 'the aborted pre-sweep left the pending entry untouched')
+  assert.equal(entry.lastReason, null)
+})
+
+test('the pre-sweep wait is bounded: an expired budget lets the review proceed', async t => {
+  t.after(() => stopCleanupRetry())
+  assert.equal(SNAPSHOT_PRE_REVIEW_SWEEP_BUDGET_MS, 15_500, 'the shipped pre-sweep budget')
+  const project = makeProject(t)
+  const tempRoot = makeHolder(t, 'wf-iso-presweep-budget-temp-')
+  const statePath = join(makeHolder(t, 'wf-iso-presweep-budget-state-'), 'pending.json')
+  const held = makeSweepableSnapshot(t, tempRoot)
+  registerPendingSnapshotCleanup(
+    { rootDir: held },
+    { statePath, releasedAt: new Date(Date.now() - 60_000).toISOString() },
+  )
+  const { calls, service } = reviewerThat()
+  const outcome = await runReviewWithCleanup(t, {
+    feature: 'a change',
+    parent: { id: 'parent-1' },
+    subagents: service,
+    workspaceDir: project,
+    isolation: {
+      tempRoot,
+      statePath,
+      preReviewSweepBudgetMs: 30,
+      preReviewSweep: {
+        retryDelaysMs: [5000],
+        sleep: () => new Promise(() => {}),
+        rm: async () => {
+          throw Object.assign(new Error('EPERM busy'), { code: 'EPERM', path: held })
+        },
+      },
+    },
+    config: { bar: 8 },
+  })
+  assert.equal(outcome.status, 'reviewed', outcome.reason)
+  assert.equal(calls.started, 1, 'the review proceeded after the bounded pre-sweep')
+  assert.equal(existsSync(held), true, 'the pending entry was not deleted')
+  const entry = readPendingSnapshots(statePath).entries[0]
+  assert.equal(entry.attempts, 0, 'the aborted wait is not recorded as a keep attempt')
+  assert.equal(entry.lastReason, null)
+})
+
+test('cancelling during the final cleanup wait returns promptly and registers the leftover', async t => {
+  t.after(() => stopCleanupRetry())
+  const project = makeProject(t)
+  const statePath = join(makeHolder(t, 'wf-iso-final-abort-state-'), 'pending.json')
+  const { service } = reviewerThat()
+  const controller = new AbortController()
+  const waits = []
+  const outcome = await runReviewWithCleanup(t, {
+    feature: 'a change',
+    parent: { id: 'parent-1' },
+    subagents: service,
+    workspaceDir: project,
+    signal: controller.signal,
+    isolation: {
+      statePath,
+      cleanupRetry: {
+        retryDelaysMs: [500, 500, 500, 500],
+        sleep: ms => {
+          waits.push(ms)
+          controller.abort()
+          // Resolves shortly even without an abort, so a regression that forgets to pass the
+          // signal fails the assertions quickly instead of hanging the suite.
+          return new Promise(resolve => setTimeout(resolve, 50))
+        },
+        rm: async path => {
+          throw Object.assign(new Error('EPERM busy'), { code: 'EPERM', path })
+        },
+      },
+    },
+    config: { bar: 8 },
+  })
+  assert.equal(outcome.status, 'reviewed', outcome.reason)
+  assert.equal(outcome.isolation.cleanup.kept, true)
+  assert.equal(outcome.isolation.cleanup.canceled, true, 'the cleanup wait saw the review signal')
+  assert.equal(outcome.isolation.cleanup.attempts, 1, 'abort ended the waits before another attempt')
+  assert.deepEqual(waits, [500], 'only the first wait was entered')
+  assert.equal(outcome.isolation.cleanup.pending.ok, true)
+  assert.equal(readPendingSnapshots(statePath).entries.length, 1, 'the leftover is still registered')
+  assert.equal(outcome.isolation.cleanup.janitor, true)
+})
+
+test('unload stops a janitor started after the startup controller has already finished', async t => {
+  t.after(() => stopCleanupRetry())
+  const statePath = join(makeHolder(t, 'wf-iso-mount3-state-'), 'pending.json')
+  const timers = []
+  const { ctx, effects } = makeMountCtx()
+  applyCore(ctx, {}, {
+    cleanup: {
+      statePath,
+      setTimeout: (fn, ms) => {
+        const handle = { fn, ms, cleared: false, unref() {} }
+        timers.push(handle)
+        return handle
+      },
+      clearTimeout: handle => {
+        handle.cleared = true
+      },
+      now: () => Date.now(),
+    },
+  })
+  const effect = effects.find(entry => entry.label === 'dsh-workflow: reviewer snapshot cleanup timer')
+  assert.ok(effect, 'the mount registered the cleanup disposer')
+  // The startup controller's first sweep finds nothing pending and stops itself.
+  await timers[0].fn()
+  assert.equal(stopCleanupRetry(), false, 'the startup controller has already stopped')
+  const later = ensureCleanupRetry({ statePath, intervalMs: 10_000, windowMs: 60_000 })
+  assert.equal(later.started, true, 'a later review-started janitor is a NEW controller')
+  // Unload happens after the startup controller is gone.
+  effect.dispose()
+  assert.equal(later.stopped, true, 'the disposer stopped the review-started janitor, not only the startup handle')
+  assert.equal(stopCleanupRetry(), false, 'no controller reference survives unload')
+  assert.equal(
+    ensureCleanupRetry({ statePath }).started,
+    true,
+    'a remount can start a fresh controller after unload',
+  )
+  stopCleanupRetry()
 })

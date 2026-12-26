@@ -118,6 +118,91 @@ const MUTANTS = [
   const entries = current.entries.slice(0, limit).map(entry => ({`,
     expect: /status view|never deletes|read-only/i,
   },
+  {
+    id: 'I12',
+    what: 'the outer retry gives up after the first transient failure, so a busy directory is never waited out',
+    file: 'lib/review-sandbox.js',
+    find: `    if (outcome.transient !== true) break`,
+    replace: `    break`,
+    expect: /retry|wait|attempt/i,
+  },
+  {
+    id: 'I13',
+    what: 'the pre-delete link scan no longer refuses a copy that contains a link',
+    file: 'lib/review-sandbox.js',
+    find: `    if (inside.links > 0) {`,
+    replace: `    if (false) {`,
+    expect: /link/i,
+  },
+  {
+    id: 'I14',
+    what: 'the canary guard is dropped, so a snapshot whose canary vanished is deleted anyway',
+    file: 'lib/review-sandbox.js',
+    find: `  if (!existsSync(canaryPath)) {`,
+    replace: `  if (false) {`,
+    expect: /canary/i,
+  },
+  {
+    id: 'I15',
+    what: 'every fs error is treated as transient, so a real permission refusal (EACCES) is retried by the outer schedule',
+    file: 'lib/review-sandbox.js',
+    find: `function isTransientRemovalError(error) {
+  return typeof error?.code === 'string' && SNAPSHOT_REMOVE_TRANSIENT_CODES.includes(error.code)
+}`,
+    replace: `function isTransientRemovalError(error) {
+  return error !== null && error !== undefined
+}`,
+    expect: /EACCES|transient|not retried/i,
+  },
+  {
+    id: 'I16',
+    what: 'the cleanup single-flight lock is removed, so overlapping sweeps delete and write the pending list concurrently',
+    file: 'lib/review-sandbox.js',
+    find: `  const run = cleanupLockTail.then(
+    () => (shouldRun() ? task() : CLEANUP_LOCK_SKIPPED),
+    () => (shouldRun() ? task() : CLEANUP_LOCK_SKIPPED),
+  )`,
+    replace: `  const run = Promise.resolve().then(() => task())`,
+    expect: /single-flight|never two deletions|one at a time|overlap|registration/i,
+  },
+  {
+    id: 'I17',
+    what: 'the startup cleanup runs immediately instead of being deferred, so mount/UI waits on it',
+    file: 'lib/review-sandbox.js',
+    find: `  return ensureCleanupRetry({ ...options, initialDelayMs: startupDelayMs })`,
+    replace: `  return ensureCleanupRetry({ ...options, initialDelayMs: 0 })`,
+    expect: /deferred|first sweep|startup/i,
+  },
+  {
+    id: 'I18',
+    what: 'the plugin disposer stops only the already-finished startup handle, leaving a later review-started janitor running after unload',
+    file: 'lib/index.js',
+    find: `          stopCleanupRetry()
+          startupCleanup?.stop?.()`,
+    replace: `          startupCleanup?.stop?.()`,
+    expect: /review-started janitor|disposer|unload/i,
+  },
+  {
+    id: 'I19',
+    what: 'the cancellation re-check after the awaited pre-sweep is dropped, so a review cancelled during the wait still creates a snapshot and starts a reviewer',
+    file: 'lib/review.js',
+    find: `  if (signal?.aborted) {
+    // POST-SWEEP RE-CHECK (the awaited pre-sweep above may have yielded to the caller's abort).
+    return finish({`,
+    replace: `  if (false) {
+    // POST-SWEEP RE-CHECK (the awaited pre-sweep above may have yielded to the caller's abort).
+    return finish({`,
+    expect: /cancel|pre-sweep|reviewer child/i,
+  },
+  {
+    id: 'I20',
+    what: 'the final cleanup is not given the review signal, so a cancelled review still waits out the whole outer retry schedule',
+    file: 'lib/review.js',
+    find: `              ...(signal !== undefined ? { signal } : {}),
+            })`,
+    replace: `            })`,
+    expect: /cancel|promptly|wait|leftover/i,
+  },
 ]
 
 function run() {

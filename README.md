@@ -75,15 +75,16 @@ a DSH version string.
   parsed from the final text blocks (raw JSON, or one whole-reply JSON fence).
 
 The alpha.2 failure was reproduced with a live read-only `workflow_review` probe under
-0.5.0. **0.5.1 was then deployed to the running alpha.2 host and live-reviewed after a
-restart: a real `workflow_review` passed with overall 9.14, parsed from the reviewer's final
-text** — the alpha text path is live verified. **0.5.2 adds schema validation of the parsed
-raw object before normalisation (fail closed) and a bounded corrective retry** for an
+0.5.0. **0.5.1 and 0.5.2 were deployed to the running alpha.2 host and live-reviewed after
+restarts: real `workflow_review` calls passed with overall 9.14, parsed from the reviewer's
+final text** — the alpha text path is live verified. **0.5.2 added schema validation of the
+parsed raw object before normalisation (fail closed) and a bounded corrective retry** for an
 unparseable or schema-invalid completed reply on that alpha path, sharing the existing
 2-attempt ceiling with transient `error`/`aborted` retries; a payload with high scores but a
-missing/extra/wrong-typed field or a bad `severity` enum can never pass. Those 0.5.2 changes
-are unit- and smoke-tested in the repository; the installed copy changes only when the
-profile is synced and DSH restarted. The stable RC.5 path remains not installed or
+missing/extra/wrong-typed field or a bad `severity` enum can never pass. **0.5.3** hardens
+reviewer snapshot cleanup and startup (below); it is unit-, smoke- and mutation-harness-tested
+in the repository and **not yet deployed or live-tested** — the installed copy changes only
+when the profile is synced and DSH restarted. The stable RC.5 path remains not installed or
 live-tested. `package.json` declares `engines.dsh` covering both lines.
 
 When the reviewer works on the disposable copied workspace, its prompt also asks it not to
@@ -93,6 +94,21 @@ session project and the approval layer may refuse the call); it can use
 command, or explicit paths inside the copy. That is prompt guidance only, **not an
 approval-policy change**: the approval classification, exemptions and gate are untouched, and
 a refusal for a path outside the session project may still occur.
+
+**Reviewer snapshot cleanup and startup (0.5.3).** The reviewer's disposable copy is deleted
+through the guards above. On Windows a child process whose current working directory is still
+inside the copy makes the delete fail with `EPERM`; 0.5.3 waits in real time (500 ms + 1 s + 2 s +
+4 s + 8 s, bounded at 15.5 s) and re-runs every guard before each retry, so a child that exits
+shortly after the reviewer no longer leaves a snapshot behind. Startup cleanup is deferred (~5 s,
+unref'd timer) so mounting the plugin never waits on a deletion, and is cancelled on unload. If a
+delete still fails, the root is recorded in the pending-cleanup list under the OS temp directory,
+reported by `workflow_status` with attempts and the failing path, and the bounded background
+janitor keeps retrying for up to 10 minutes; the plugin never kills a process and never follows a
+link. Cancelling a review stops the cleanup waits (a still-present root is left registered for the
+janitor), and the best-effort pre-sweep wait is bounded to 15.5 s so a review can never be held up
+by a long background cleanup. Excluding `.tmp` via `review.snapshot.exclude` reduced reviewer
+snapshots in this repository from 213 MB to ~11 MB; that is user configuration, not a default.
+`engines.dsh` and the peer dependency ranges are unchanged from 0.5.2.
 
 ### What you should see after installing
 

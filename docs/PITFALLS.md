@@ -408,6 +408,48 @@ write). **VERIFIED** by the isolation-suite cases: a guard-kept sweep's reason i
 read, a hand-removed root drops the entry, a released entry is still swept, a corrupt list is
 reported, the status view deletes nothing, and the frozen-clock retry stops at its ceiling.
 
+### On Windows a child's working directory is what makes a snapshot delete `EPERM` — not size, read-only files or an open handle
+Symptom: a `workflow_review` finished, its disposable copy could not be removed, and
+`%TEMP%\dsh-review-*` accumulated (with `.tmp` included each root was 213 MB; the project now
+excludes `.tmp`, so ~11 MB). `fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 8,
+retryDelay: 250 })` returned `EPERM, syscall=rm` in **~1 ms** — the built-in retry did not wait at
+all for this class. Root cause (reproduced 2026-12-26, Windows): a child or grandchild process
+still has its CURRENT WORKING DIRECTORY inside the snapshot copy, so Windows refuses to remove the
+directory until that process exits or leaves it. A plain open file handle was tested and did NOT
+reproduce it; read-only files/dirs did NOT; a large tree did NOT (the EPERM still occurred at
+~11 MB with `.tmp` excluded). A child spawned with `cwd` inside the copy reproduced it
+immediately, and deletion succeeded once that child exited. Reviewer-spawned test runners can
+briefly outlive the reviewer and inherit a cwd inside the copy.
+
+Fix (0.5.3): the guarded delete now makes one attempt per target synchronously and passes no
+`maxRetries`/`retryDelay`; waiting is an OUTER asynchronous schedule (`fs.promises.rm`, real waits
+0.5/1/2/4/8 s = 15.5 s total, initial attempt + at most five retries) that re-runs EVERY guard
+before every attempt (root name/temp containment/reparse checks, project containment, link scan,
+canary, marker). Only `EPERM`/`EBUSY`/`ENOTEMPTY` are retried; a guard refusal is never retried;
+an exhausted schedule registers the root with a bounded one-line reason naming the first failing
+path (`error.path`/`error.dest`, or "the error reported no path"). Startup cleanup is deferred
+(~5 s unref'd timer, started by mount but never awaited, cancelled through `ctx.effect` on unload)
+and single-flight, so mount/UI never blocks on a snapshot delete. **Do not kill the holding
+process**: it is usually a reviewer's own test child, waiting is the fix and killing is not the
+plugin's call. **VERIFIED** by the real win32 child-cwd regression in
+`test/review-isolation.test.mjs` (detached helper with cwd inside the copy exits itself after
+1.5 s; the retry removes the root), the deterministic retry/abort/re-run-guards cases, and the
+2026-12-26 incident (first attempt EPERM, manual deletion succeeded shortly after child release).
+
+**Making the pre-sweep async created a second, subtler trap — an awaited wait is a new
+cancellation point.** `runReview` checked `signal.aborted` before the leftover sweep, then awaited
+that sweep; a caller who cancelled DURING the wait still got a snapshot created and the reviewer
+started with an already-aborted signal, counted as an attempt (independent review round 1, major).
+Fix: re-check the signal after the await, before creating anything, and return the same
+`incomplete` cancellation record as the earlier check. Related round-1 fixes: the review signal is
+passed to the final cleanup too (applied after test seams so it cannot be overridden); the
+unload disposer stops the MODULE-LEVEL janitor (`stopCleanupRetry()`) because a review can start a
+NEW singleton after the startup controller has stopped itself; lock acquisition is abort-aware and
+the pre-sweep's lock wait and retry waits share one 15.5 s budget, so a review cannot wait out a
+background sweep's whole window. **VERIFIED** by the new isolation tests (cancellation during the
+pre-sweep and final cleanup, expired pre-sweep budget, cancelled queued sweep, unload after the
+startup controller finished) and mutants I18–I20.
+
 ### A name list is not a classifier
 `SHELL_TOOLS` enumerated the shell tools the plugin knew (`bash`, `pwsh`, `exec`, …). The host then moved
 its shell to `ops_bash`, supplied by an ops plugin, and a plain `ops_bash{command: "del /f /s /q …"}`
