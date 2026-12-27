@@ -730,6 +730,13 @@ function panelHelpers() {
     'projectFileResult',
     'projectFileAbsent',
     'projectFailureText',
+    // the workspaceFiles read ADDRESS: absolute path joining, Session working-directory/host
+    // resolution (new and 0.3 hosts), the legacy-shape classification, and the reader itself,
+    // so the request shape and both compatibility arms can be driven without a browser.
+    'projectFilePath',
+    'projectReadLocation',
+    'legacyWorkspaceReadFailure',
+    'readProjectWorkflow',
     // the EFFECTIVE-CONFIGURATION mirror — the whole point of these being functions rather
     // than inline render code is that the host's own resolution can be run beside them.
     'isConfigObject',
@@ -771,6 +778,8 @@ function panelHelpers() {
     'BAR_MIN',
     'BAR_MAX',
     'FAIL_CLOSED_APPROVAL',
+    'PROJECT_FILE',
+    'PROJECT_FILE_LINES',
   ]
   const constants = constNames.map(name => `const ${name} = ${liftedConst(source, name)}`)
   return new Function(
@@ -1470,7 +1479,7 @@ test('exactly ONE row carries the configuration page, and the switch survives on
   // previous shape) put the SAME form on the bundle's page twice, which is the duplicate
   // the user asked to have removed. The extraction is per-registration, so this is exact:
   // a third row added back later fails here.
-  const keys = [...source.matchAll(/'src-12453345_-dsh-workflow#([A-Za-z0-9_-]+)'/g)].map(match => match[1])
+  const keys = [...source.matchAll(/'dsh-workflow-manager#([A-Za-z0-9_-]+)'/g)].map(match => match[1])
   assert.deepEqual(
     [...new Set(keys)],
     ['dsh-workflow-core'],
@@ -1556,7 +1565,7 @@ test('the panel row\'s patch values match the runtime defaults', () => {
   // the shipped patch, and compared with `DEFAULT_CONFIG`, so a divergence between the
   // two layers fails here instead of only on a machine with no override.
   const patch = readFileSync(join(REPO, 'cordis.patch.yml'), 'utf8')
-  const panelRow = patch.slice(patch.indexOf('src-12453345_-dsh-workflow/panel'))
+  const panelRow = patch.slice(patch.indexOf('dsh-workflow-manager/panel'))
   assert.ok(panelRow.length > 0, 'the panel row left cordis.patch.yml')
 
   const scalar = (key, raw) => {
@@ -1670,8 +1679,13 @@ test('the project tab reads the project file and the defaults layer, with no wri
   )
   assert.match(
     read,
-    /read\(sessionId, PROJECT_FILE, \{ limit: PROJECT_FILE_LINES \}, controller\?\.signal\)/,
-    'the read must pass the session, the project file, a range object and the abort signal, in the descriptor\'s order',
+    /const request = \[sessionId, location, \{ limit: PROJECT_FILE_LINES \}, signal\]/,
+    'the read must pass the session, the resolved WorkspaceLocation, a range object and the abort signal, in the descriptor\'s order',
+  )
+  assert.match(
+    read,
+    /projectReadLocation\(ctx, sessionId\)/,
+    'the absolute path and execution host must be resolved from the Session at read time',
   )
 
   // WRITES ARE THE TOOL'S, NOT THIS BUNDLE'S. The namespace exposes no mutation
@@ -1858,9 +1872,69 @@ test('every key the tab renders exists in BOTH dictionaries, and the computed on
   }
 })
 
-test('the project tab resolves the file through the Session, and the path mirrors the host', () => {
-  const { projectFilePath } = panelHelpers()
+const READ_SESSION = 'session-1'
 
+/** A fake Session carrying only the working-directory/host projection surface. */
+function readProjectionSession({ method, projection, host } = {}) {
+  const faces = {
+    workingDirectory: { getSnapshot: () => projection },
+    workingDirectoryHost: { getSnapshot: () => host },
+  }
+  const session = {
+    projections: { faceOf: key => faces[key] ?? { getSnapshot: () => undefined } },
+  }
+  if (method !== undefined) session.workingDirectory = method
+  return session
+}
+
+/** A fake ctx.sessions service borrowing one retained Session and serving one list snapshot. */
+function readSessions(session, list) {
+  return {
+    binding: id => (id === READ_SESSION && session !== undefined ? { session } : undefined),
+    list: { getSnapshot: () => list },
+  }
+}
+
+/** A fake browser ctx for readProjectWorkflow: records every read call and every published state. */
+function readHarness(read, session) {
+  const calls = []
+  const states = []
+  const ctx = {
+    sessions: readSessions(session, undefined),
+    get: name =>
+      name === 'remote.workspaceFiles'
+        ? {
+            read: (...args) => {
+              calls.push(args)
+              return read(...args)
+            },
+          }
+        : undefined,
+  }
+  return { ctx, calls, states, setState: state => states.push(state) }
+}
+
+function okWorkflowResult(path = '/srv/app/.dsh/workflow.yml') {
+  return {
+    ok: true,
+    value: { absolutePath: path, text: 'tier: strict\n', lines: 1, eof: true, version: 'v1', bytes: 12 },
+  }
+}
+
+async function flushProjectRead() {
+  await new Promise(resolve => setImmediate(resolve))
+}
+
+test('the project tab injects sessions so it can address the Session working directory', () => {
+  const source = readFileSync(join(REPO, 'lib', 'client.js'), 'utf8')
+  const declarations = [...source.matchAll(/^ {4}const inject = \[([^\]]*)\]$/gm)].map(match => match[1])
+  assert.equal(declarations.length, 1, 'the client bundle must declare its inject list once')
+  const services = declarations[0].split(',').map(part => part.trim()).filter(Boolean)
+  assert.ok(services.includes("'sessions'"), 'sessions must be injected to resolve the file address')
+  assert.ok(services.includes("'remote.workspaceFiles'"), 'workspaceFiles remains the read path')
+})
+
+test('the project tab resolves the file through the Session, and the path mirrors the host', () => {
   // MIRROR of `join(projectDir, WORKFLOW_RELATIVE_PATH)`: `lib/workflow-file.js` exports
   // `WORKFLOW_RELATIVE_PATH = join('.dsh', 'workflow.yml')`, so the browser copy must be
   // the same two segments in the same order. Pinned against the host's own export rather
@@ -1874,19 +1948,514 @@ test('the project tab resolves the file through the Session, and the path mirror
   const source = readFileSync(join(REPO, 'lib', 'client.js'), 'utf8')
   const mirror = [...source.matchAll(/const PROJECT_FILE = '([^']+)'/g)].map(match => match[1])
   assert.deepEqual(mirror, ['.dsh/workflow.yml'], 'the browser mirror of the relative path must match')
-
-  // The path is RELATIVE to the session's workspace root — the workspace-files README
-  // states the rule ("accept an absolute path or one relative to the selected Session's
-  // workspace root"), and an absolute path here would be a guess about the project
-  // directory the browser does not have.
   assert.ok(
     !mirror[0].startsWith('/') && !/^[A-Za-z]:/.test(mirror[0]),
-    'the path must stay workspace-relative',
+    'the mirrored constant stays relative; the Session directory is joined to it at read time',
   )
 
-  // ...and the constant is what the read actually uses, not a decoration.
   const read = clientFunction(source, 'readProjectWorkflow')
-  assert.match(read, /read\(sessionId, PROJECT_FILE,/, 'the read must use the mirrored constant')
+  assert.match(read, /projectReadLocation\(ctx, sessionId\)/, 'the read must resolve the absolute location')
+})
+
+test('projectFilePath joins the workflow file onto Windows, UNC and POSIX absolute directories', () => {
+  const { projectFilePath } = panelHelpers()
+  assert.equal(projectFilePath('C:\\work\\project'), 'C:\\work\\project\\.dsh\\workflow.yml')
+  assert.equal(projectFilePath('C:\\work\\project\\'), 'C:\\work\\project\\.dsh\\workflow.yml')
+  assert.equal(projectFilePath('C:\\'), 'C:\\.dsh\\workflow.yml')
+  assert.equal(projectFilePath('C:/work/project/'), 'C:\\work\\project\\.dsh\\workflow.yml')
+  assert.equal(projectFilePath('\\\\server\\share\\project'), '\\\\server\\share\\project\\.dsh\\workflow.yml')
+  assert.equal(projectFilePath('\\\\server\\share\\'), '\\\\server\\share\\.dsh\\workflow.yml')
+  assert.equal(projectFilePath('\\\\server\\share'), '\\\\server\\share\\.dsh\\workflow.yml')
+  assert.equal(projectFilePath('/home/user/project'), '/home/user/project/.dsh/workflow.yml')
+  assert.equal(projectFilePath('/home/user/project/'), '/home/user/project/.dsh/workflow.yml')
+  assert.equal(projectFilePath('/'), '/.dsh/workflow.yml')
+  assert.equal(projectFilePath('///'), '/.dsh/workflow.yml')
+  assert.equal(projectFilePath('relative/project'), undefined)
+  assert.equal(projectFilePath('./project'), undefined)
+  assert.equal(projectFilePath('C:relative'), undefined)
+  assert.equal(projectFilePath('\\\\server'), undefined)
+  assert.equal(projectFilePath(''), undefined)
+  assert.equal(projectFilePath(undefined), undefined)
+})
+
+test('projectReadLocation prefers the selected workingDirectoryHost and its cwd', () => {
+  const { projectReadLocation } = panelHelpers()
+  const session = readProjectionSession({
+    method: () => 'C:\\local\\repo',
+    projection: 'C:\\local\\repo',
+    host: { id: 'exec-7', cwd: '/srv/repo/' },
+  })
+  assert.deepEqual(projectReadLocation({ sessions: readSessions(session, undefined) }, READ_SESSION), {
+    path: '/srv/repo/.dsh/workflow.yml',
+    hostId: 'exec-7',
+  })
+})
+
+test('projectReadLocation uses session.workingDirectory before projections and list rows', () => {
+  const { projectReadLocation } = panelHelpers()
+  const session = readProjectionSession({
+    method: () => 'C:\\work\\repo\\',
+    projection: '/projection/wrong',
+    host: null,
+  })
+  const list = {
+    projectionsBySession: { [READ_SESSION]: { values: { workingDirectory: '/list/wrong' } } },
+    byId: { [READ_SESSION]: { cwd: '/row/wrong' } },
+  }
+  assert.deepEqual(projectReadLocation({ sessions: readSessions(session, list) }, READ_SESSION), {
+    path: 'C:\\work\\repo\\.dsh\\workflow.yml',
+  })
+})
+
+test('projectReadLocation falls back through old-host projections and list rows', () => {
+  const { projectReadLocation } = panelHelpers()
+  // A 0.3 Session has no workingDirectory() method, but it does expose the projection store.
+  let session = readProjectionSession({ projection: '/legacy/from/projection', host: null })
+  assert.deepEqual(projectReadLocation({ sessions: readSessions(session, undefined) }, READ_SESSION), {
+    path: '/legacy/from/projection/.dsh/workflow.yml',
+  })
+  // The list snapshot's shared projection values come before the row's summary fields.
+  session = readProjectionSession({ host: null })
+  let list = {
+    projectionsBySession: { [READ_SESSION]: { values: { workingDirectory: '/legacy/from/shared' } } },
+    byId: {
+      [READ_SESSION]: {
+        projectionValues: { workingDirectory: '/legacy/from/row' },
+        cwd: '/legacy/from/cwd',
+      },
+    },
+  }
+  assert.deepEqual(projectReadLocation({ sessions: readSessions(session, list) }, READ_SESSION), {
+    path: '/legacy/from/shared/.dsh/workflow.yml',
+  })
+  // Then the row's summary projections, then the row's plain cwd.
+  list = {
+    byId: {
+      [READ_SESSION]: {
+        projectionValues: { workingDirectory: '/legacy/from/row' },
+        cwd: '/legacy/from/cwd',
+      },
+    },
+  }
+  assert.deepEqual(projectReadLocation({ sessions: readSessions(session, list) }, READ_SESSION), {
+    path: '/legacy/from/row/.dsh/workflow.yml',
+  })
+  list = { byId: { [READ_SESSION]: { cwd: '/legacy/from/cwd' } } }
+  assert.deepEqual(projectReadLocation({ sessions: readSessions(session, list) }, READ_SESSION), {
+    path: '/legacy/from/cwd/.dsh/workflow.yml',
+  })
+  // An even older list shape carried rows in `items` instead of `byId`.
+  list = { items: [{ id: READ_SESSION, cwd: '/legacy/from/item' }] }
+  assert.deepEqual(projectReadLocation({ sessions: readSessions(session, list) }, READ_SESSION), {
+    path: '/legacy/from/item/.dsh/workflow.yml',
+  })
+})
+
+test('projectReadLocation degrades when services or projections are missing or throw', () => {
+  const { projectReadLocation } = panelHelpers()
+  assert.equal(projectReadLocation({}, READ_SESSION), undefined)
+  assert.equal(projectReadLocation({ sessions: {} }, READ_SESSION), undefined)
+  const throwingSession = {
+    workingDirectory: () => {
+      throw new Error('session gone')
+    },
+    projections: {
+      faceOf: () => {
+        throw new Error('projection store gone')
+      },
+    },
+  }
+  assert.equal(
+    projectReadLocation({ sessions: { binding: () => { throw new Error('binding gone') } } }, READ_SESSION),
+    undefined,
+  )
+  assert.equal(
+    projectReadLocation({ sessions: { binding: () => ({ session: throwingSession }) } }, READ_SESSION),
+    undefined,
+  )
+  const ctx = {
+    get sessions() {
+      throw new Error('sessions not injected')
+    },
+  }
+  assert.equal(projectReadLocation(ctx, READ_SESSION), undefined)
+  // A throwing session does not hide a readable list row.
+  const fallback = {
+    sessions: {
+      binding: () => ({ session: throwingSession }),
+      list: { getSnapshot: () => ({ byId: { [READ_SESSION]: { cwd: '/from/list' } } }) },
+    },
+  }
+  assert.deepEqual(projectReadLocation(fallback, READ_SESSION), { path: '/from/list/.dsh/workflow.yml' })
+  // An invalid host cwd falls back to the local directory instead of sending a bad hostId.
+  const invalidHost = readProjectionSession({
+    method: () => '/local/repo',
+    host: { id: 'exec-1', cwd: 'relative/host/dir' },
+  })
+  assert.deepEqual(projectReadLocation({ sessions: readSessions(invalidHost, undefined) }, READ_SESSION), {
+    path: '/local/repo/.dsh/workflow.yml',
+  })
+})
+
+test('the project read requests a WorkspaceLocation with the absolute path and selected host', async () => {
+  const { readProjectWorkflow } = panelHelpers()
+  const hostSession = readProjectionSession({
+    method: () => 'C:\\local\\repo',
+    host: { id: 'exec-9', cwd: '/srv/app' },
+  })
+  const remote = readHarness(() => Promise.resolve(okWorkflowResult()), hostSession)
+  readProjectWorkflow(remote.ctx, READ_SESSION, remote.setState)
+  await flushProjectRead()
+  assert.equal(remote.calls.length, 1)
+  const [sessionArg, locationArg, rangeArg, signalArg] = remote.calls[0]
+  assert.equal(sessionArg, READ_SESSION)
+  assert.deepEqual(locationArg, { path: '/srv/app/.dsh/workflow.yml', hostId: 'exec-9' })
+  assert.deepEqual(rangeArg, { limit: 400 })
+  assert.ok(signalArg === undefined || typeof signalArg.aborted === 'boolean', 'the abort signal must be passed')
+  assert.deepEqual(remote.states[0], { state: 'loading' })
+  assert.equal(remote.states.at(-1).state, 'ready')
+  assert.equal(remote.states.at(-1).hasReader, true)
+  assert.equal(remote.states.at(-1).file.state, 'ok')
+  assert.equal(remote.states.at(-1).file.path, '/srv/app/.dsh/workflow.yml')
+
+  const local = readHarness(
+    () => Promise.resolve(okWorkflowResult('/home/me/app/.dsh/workflow.yml')),
+    readProjectionSession({ method: () => '/home/me/app/', host: null }),
+  )
+  readProjectWorkflow(local.ctx, READ_SESSION, local.setState)
+  await flushProjectRead()
+  assert.deepEqual(local.calls[0][1], { path: '/home/me/app/.dsh/workflow.yml' })
+})
+
+test('the project read retries the legacy string shape only for the old path-field boundary failure', async () => {
+  const { readProjectWorkflow } = panelHelpers()
+  const oldFailure = {
+    ok: false,
+    error: {
+      code: 'gateway/input-invalid',
+      message: 'typert gateway: workspaceFiles/read: wire field "path" failed boundary validation',
+      details: { endpoint: 'workspaceFiles/read', field: 'path' },
+    },
+  }
+  let first = true
+  const h = readHarness(() => {
+    if (first) {
+      first = false
+      return Promise.resolve(oldFailure)
+    }
+    return Promise.resolve(okWorkflowResult('/repo/.dsh/workflow.yml'))
+  }, readProjectionSession({ method: () => '/repo', host: null }))
+  readProjectWorkflow(h.ctx, READ_SESSION, h.setState)
+  await flushProjectRead()
+  assert.equal(h.calls.length, 2)
+  assert.deepEqual(h.calls[0][1], { path: '/repo/.dsh/workflow.yml' })
+  assert.equal(h.calls[1][0], READ_SESSION)
+  assert.equal(h.calls[1][1], '.dsh/workflow.yml')
+  assert.deepEqual(h.calls[1][2], { limit: 400 })
+  assert.equal(h.calls[1][3], h.calls[0][3], 'the retry uses the same AbortSignal')
+  assert.equal(h.states.at(-1).state, 'ready')
+  assert.equal(h.states.at(-1).file.state, 'ok')
+  assert.equal(h.states.at(-1).file.path, '/repo/.dsh/workflow.yml')
+})
+
+test('the project read trusts structured gateway details for the old path field', async () => {
+  const { readProjectWorkflow } = panelHelpers()
+  // The details carry the old signal; even a message without the boundary wording is enough.
+  const oldFailure = {
+    ok: false,
+    error: {
+      code: 'gateway/input-invalid',
+      message: 'typert gateway: workspaceFiles/read: request rejected',
+      details: { endpoint: 'workspaceFiles/read', field: 'path' },
+    },
+  }
+  let first = true
+  const h = readHarness(() => {
+    if (first) {
+      first = false
+      return Promise.resolve(oldFailure)
+    }
+    return Promise.resolve(okWorkflowResult('/repo/.dsh/workflow.yml'))
+  }, readProjectionSession({ method: () => '/repo', host: null }))
+  readProjectWorkflow(h.ctx, READ_SESSION, h.setState)
+  await flushProjectRead()
+  assert.equal(h.calls.length, 2)
+  assert.equal(h.calls[1][1], '.dsh/workflow.yml')
+  assert.equal(h.states.at(-1).file.state, 'ok')
+
+  // The details name location, so even a message that says "path" must not select the retry.
+  const deceptive = {
+    ok: false,
+    error: {
+      code: 'gateway/input-invalid',
+      message: 'typert gateway: workspaceFiles/read: wire field "path" failed boundary validation',
+      details: { endpoint: 'workspaceFiles/read', field: 'location' },
+    },
+  }
+  const current = readHarness(
+    () => Promise.resolve(deceptive),
+    readProjectionSession({ method: () => '/repo', host: null }),
+  )
+  readProjectWorkflow(current.ctx, READ_SESSION, current.setState)
+  await flushProjectRead()
+  assert.equal(current.calls.length, 1)
+  assert.equal(current.states.at(-1).failure.error, deceptive.error.message)
+})
+
+test('the project read accepts the exact old path message when gateway details are absent', async () => {
+  const { readProjectWorkflow } = panelHelpers()
+  const oldFailure = {
+    ok: false,
+    error: {
+      code: 'gateway/input-invalid',
+      message: 'typert gateway: workspaceFiles/read: wire field "path" failed boundary validation',
+    },
+  }
+  let first = true
+  const h = readHarness(() => {
+    if (first) {
+      first = false
+      return Promise.resolve(oldFailure)
+    }
+    return Promise.resolve(okWorkflowResult('/repo/.dsh/workflow.yml'))
+  }, readProjectionSession({ method: () => '/repo', host: null }))
+  readProjectWorkflow(h.ctx, READ_SESSION, h.setState)
+  await flushProjectRead()
+  assert.equal(h.calls.length, 2)
+  assert.equal(h.calls[1][1], '.dsh/workflow.yml')
+  assert.equal(h.states.at(-1).file.state, 'ok')
+})
+
+test('the project read does not retry a current location-field boundary failure', async () => {
+  const { readProjectWorkflow } = panelHelpers()
+  const message = 'typert gateway: workspaceFiles/read: wire field "location" failed boundary validation'
+  const currentFailure = {
+    ok: false,
+    error: {
+      code: 'gateway/input-invalid',
+      message,
+      details: { endpoint: 'workspaceFiles/read', field: 'location' },
+    },
+  }
+  const structured = readHarness(
+    () => Promise.resolve(currentFailure),
+    readProjectionSession({ method: () => '/repo', host: null }),
+  )
+  readProjectWorkflow(structured.ctx, READ_SESSION, structured.setState)
+  await flushProjectRead()
+  assert.equal(structured.calls.length, 1, 'a current location failure must not be retried')
+  assert.equal(structured.states.at(-1).failure.error, message, 'the original error must be surfaced')
+
+  const bare = readHarness(
+    () => Promise.resolve({ ok: false, error: { code: 'gateway/input-invalid', message } }),
+    readProjectionSession({ method: () => '/repo', host: null }),
+  )
+  readProjectWorkflow(bare.ctx, READ_SESSION, bare.setState)
+  await flushProjectRead()
+  assert.equal(bare.calls.length, 1, 'a location message must never select the old path retry')
+  assert.equal(bare.states.at(-1).failure.error, message)
+})
+
+test('the project read delivers a non-boundary failure without retrying', async () => {
+  const { readProjectWorkflow } = panelHelpers()
+  const cases = [
+    {
+      why: 'a missing file is not a shape failure',
+      failure: {
+        ok: false,
+        error: { code: 'workspace-file/not-found', message: 'ENOENT: no such file, open /repo/.dsh/workflow.yml' },
+      },
+    },
+    {
+      why: 'the old path field on another endpoint is not this read',
+      failure: {
+        ok: false,
+        error: {
+          code: 'gateway/input-invalid',
+          message: 'typert gateway: workspaceFiles/stat: wire field "path" failed boundary validation',
+          details: { endpoint: 'workspaceFiles/stat', field: 'path' },
+        },
+      },
+    },
+    {
+      why: 'the right field and endpoint with a different code are not a boundary-shape signal',
+      failure: {
+        ok: false,
+        error: {
+          code: 'gateway/bad-request',
+          message: 'typert gateway: workspaceFiles/read: wire field "path" failed boundary validation',
+          details: { endpoint: 'workspaceFiles/read', field: 'path' },
+        },
+      },
+    },
+  ]
+  for (const { why, failure } of cases) {
+    const h = readHarness(
+      () => Promise.resolve(failure),
+      readProjectionSession({ method: () => '/repo', host: null }),
+    )
+    readProjectWorkflow(h.ctx, READ_SESSION, h.setState)
+    await flushProjectRead()
+    assert.equal(h.calls.length, 1, why)
+    assert.equal(h.states.at(-1).failure.error, failure.error.message, why)
+  }
+})
+
+test('the project read surfaces a legacy retry refusal through the existing failure handler', async () => {
+  const { readProjectWorkflow } = panelHelpers()
+  const oldFailure = {
+    ok: false,
+    error: {
+      code: 'gateway/input-invalid',
+      message: 'typert gateway: workspaceFiles/read: wire field "path" failed boundary validation',
+      details: { endpoint: 'workspaceFiles/read', field: 'path' },
+    },
+  }
+  const refusal = {
+    ok: false,
+    error: { code: 'workspace-file/not-found', message: 'ENOENT: .dsh/workflow.yml is not there' },
+  }
+  let first = true
+  const h = readHarness(() => {
+    if (first) {
+      first = false
+      return Promise.resolve(oldFailure)
+    }
+    return Promise.resolve(refusal)
+  }, readProjectionSession({ method: () => '/repo', host: null }))
+  readProjectWorkflow(h.ctx, READ_SESSION, h.setState)
+  await flushProjectRead()
+  assert.equal(h.calls.length, 2)
+  const last = h.states.at(-1)
+  assert.equal(last.state, 'ready')
+  assert.equal(last.failure.error, refusal.error.message)
+})
+
+test('the project read reports a missing working directory without issuing a relative read', async () => {
+  const { readProjectWorkflow } = panelHelpers()
+  const h = readHarness(() => {
+    throw new Error('the read must not be called without an absolute address')
+  }, undefined)
+  readProjectWorkflow(h.ctx, READ_SESSION, h.setState)
+  await flushProjectRead()
+  assert.equal(h.calls.length, 0)
+  const last = h.states.at(-1)
+  assert.equal(last.state, 'ready')
+  assert.equal(last.hasReader, true)
+  assert.match(last.failure.error, /working directory could not be resolved/)
+})
+
+test('the project read degrades when the workspaceFiles or sessions service throws', async () => {
+  const { readProjectWorkflow } = panelHelpers()
+  const noServiceStates = []
+  const originalError = console.error
+  console.error = () => {}
+  try {
+    readProjectWorkflow(
+      {
+        get: () => {
+          throw new Error('remote gone')
+        },
+      },
+      READ_SESSION,
+      state => noServiceStates.push(state),
+    )
+  } finally {
+    console.error = originalError
+  }
+  assert.deepEqual(noServiceStates[0], { state: 'no-reader' })
+
+  const calls = []
+  const states = []
+  const ctx = {
+    sessions: {
+      binding: () => {
+        throw new Error('sessions gone')
+      },
+      list: {
+        getSnapshot: () => {
+          throw new Error('list gone')
+        },
+      },
+    },
+    get: name =>
+      name === 'remote.workspaceFiles'
+        ? {
+            read: (...args) => {
+              calls.push(args)
+              return Promise.resolve(okWorkflowResult())
+            },
+          }
+        : undefined,
+  }
+  readProjectWorkflow(ctx, READ_SESSION, state => states.push(state))
+  await flushProjectRead()
+  assert.equal(calls.length, 0)
+  assert.equal(states.at(-1).state, 'ready')
+  assert.match(states.at(-1).failure.error, /working directory could not be resolved/)
+})
+
+test('the project read surfaces a thrown read error without treating it as a legacy shape failure', async () => {
+  const { readProjectWorkflow } = panelHelpers()
+  const boundary = new Error('typert gateway: workspaceFiles/read: wire field "path" failed boundary validation')
+  boundary.code = 'gateway/input-invalid'
+  boundary.details = { endpoint: 'workspaceFiles/read', field: 'path' }
+  const rejected = readHarness(
+    () => Promise.reject(boundary),
+    readProjectionSession({ method: () => '/repo', host: null }),
+  )
+  readProjectWorkflow(rejected.ctx, READ_SESSION, rejected.setState)
+  await flushProjectRead()
+  assert.equal(rejected.calls.length, 1, 'a thrown/rejected call is not a Remote failure result')
+  assert.equal(rejected.states.at(-1).failure.error, boundary.message)
+
+  const sync = readHarness(
+    () => {
+      throw boundary
+    },
+    readProjectionSession({ method: () => '/repo', host: null }),
+  )
+  readProjectWorkflow(sync.ctx, READ_SESSION, sync.setState)
+  await flushProjectRead()
+  assert.equal(sync.calls.length, 1)
+  assert.equal(sync.states.at(-1).failure.error, boundary.message)
+})
+
+test('the project read respects an aborted signal and does not retry or publish after abort', async () => {
+  const { readProjectWorkflow } = panelHelpers()
+  const calls = []
+  let resolveFirst
+  const first = new Promise(resolve => {
+    resolveFirst = resolve
+  })
+  const states = []
+  const ctx = {
+    sessions: readSessions(readProjectionSession({ method: () => '/repo', host: null }), undefined),
+    get: name =>
+      name === 'remote.workspaceFiles'
+        ? {
+            read: (...args) => {
+              calls.push(args)
+              return first
+            },
+          }
+        : undefined,
+  }
+  const abort = readProjectWorkflow(ctx, READ_SESSION, state => states.push(state))
+  abort()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][3].aborted, true)
+  resolveFirst({
+    ok: false,
+    error: {
+      code: 'gateway/input-invalid',
+      message: 'typert gateway: workspaceFiles/read: wire field "path" failed boundary validation',
+      details: { endpoint: 'workspaceFiles/read', field: 'path' },
+    },
+  })
+  await flushProjectRead()
+  assert.equal(calls.length, 1, 'an aborted read must not start the legacy fallback')
+  assert.equal(states.length, 1, 'no state is published after abort')
 })
 
 

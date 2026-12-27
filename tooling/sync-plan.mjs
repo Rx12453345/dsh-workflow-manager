@@ -14,7 +14,7 @@
  * it. Both `--check` and the copy path use the same comparison, so the verdict and the write
  * can never disagree about what "the same file" means.
  *
- * @module src-12453345_-dsh-workflow/tooling/sync-plan
+ * @module dsh-workflow-manager/tooling/sync-plan
  */
 
 import { existsSync } from 'node:fs'

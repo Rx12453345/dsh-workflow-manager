@@ -1,6 +1,6 @@
 # Design
 
-Why `dsh-workflow` is built the way it is, and the first-party sources each decision rests on. This
+Why `dsh-workflow-manager` is built the way it is, and the first-party sources each decision rests on. This
 document is **rationale**, not instructions: for how to use the plugin see [USAGE.md](USAGE.md), for the
 traps that shaped it see [PITFALLS.md](PITFALLS.md).
 

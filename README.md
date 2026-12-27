@@ -1,4 +1,4 @@
-# dsh-workflow
+# dsh-workflow-manager
 
 A tiered, fully switchable agent-workflow harness for [DeepSeek Harness](https://github.com/deepseek-ai) (DSH). It turns the core Harness-Engineering mechanisms — context isolation, independent review, risk-graded approval, constraint retirement — into **a block of configuration**, so "adapt the process to this task" becomes a config change instead of a prompt.
 
@@ -16,7 +16,7 @@ Long-running agent work fails in ways that extra prompting does not fix:
 - **Unbounded harness.** Constraints accumulate forever. Mitchell Hashimoto's rule — *when the agent makes a mistake, change the system so it cannot make that mistake again* — produces a system that only grows unless every constraint carries a retirement condition.
 - **Uniform rigour.** Re-running the full review loop for a one-line CSS change, at the same cost as for an approval-gate rewrite, is how process gets abandoned.
 
-`dsh-workflow` packages the fixes for those four as switchable mechanisms, plus a phase machine and an artifact contract that make "verified" mean something a claim cannot fake.
+`dsh-workflow-manager` packages the fixes for those four as switchable mechanisms, plus a phase machine and an artifact contract that make "verified" mean something a claim cannot fake.
 
 **This plugin is inert until a project opts in.** It activates for a project only when that project contains `.dsh/workflow.yml`. Installing it does not change the behaviour of any existing conversation.
 
@@ -42,8 +42,14 @@ The plugin is developed in a workspace, but the DSH profile lives outside it, so
 1. Add the dependency to the profile's `package.json` — **use the directory path, not a tarball**, so code changes need no repackaging:
 
    ```json
-   "src-12453345_-dsh-workflow": "file:<absolute-path-to-plugin-checkout>"
+   "dsh-workflow-manager": "file:<absolute-path-to-plugin-checkout>"
    ```
+
+   **Renamed before first publish (0.5.5).** This package was previously named
+   `src-12453345_-dsh-workflow`. There is no compatibility alias: in an existing profile, replace
+   that dependency key (and its old installed copy) with `dsh-workflow-manager`. Loader row ids
+   (`dsh-workflow-module`, `dsh-workflow-core`, `dsh-workflow-panel`) and workflow data under
+   `.dsh/` are unchanged.
 
 2. Add the package name to the profile's `bundles` array, alongside the other bundles.
 
@@ -128,15 +134,30 @@ by a long background cleanup. Excluding `.tmp` via `review.snapshot.exclude` red
 snapshots in this repository from 213 MB to ~11 MB; that is user configuration, not a default.
 `engines.dsh` and the peer dependency ranges are unchanged from 0.5.3.
 
+**Project tab file read and the workspace-files contract (0.5.5).** DSH 0.4.0-alpha.2 changed
+all six `workspaceFiles` RPCs to take a `WorkspaceLocation` (`{ path, hostId? }`) whose `path`
+must be absolute. The 「工作流（本工程）」 tab therefore resolves the Session's working directory
+and selected execution host on the client — `sessions.binding(sessionId)?.session`,
+`session.workingDirectory()`, and the `workingDirectoryHost` projection (`{ id, cwd }` or null) —
+joins `.dsh/workflow.yml` for Windows drive, UNC and POSIX roots, and calls
+`read(sessionId, location, range, signal)`. DSH 0.3.0-rc.5 remains supported: its old signature is
+`read(sessionId, pathString, range, signal)`, where the relative project path resolves against the
+Session's current working directory. The tab retries that old string shape **once** only when a
+Remote failure is `gateway/input-invalid` with
+`details: { endpoint: 'workspaceFiles/read', field: 'path' }` — the old wire field's name. A
+current-host `field: 'location'` failure is surfaced unchanged and is never retried; neither are
+not-found, permission or transport failures. The read stays read-only, and `engines.dsh` still
+declares `^0.3.0-rc.5 || ^0.4.0-alpha.2`. The failure this fixes was observed on DSH 0.4.0-rc.1.
+
 ### What you should see after installing
 
 The plugin mounts **three** Loader rows, each independently switchable:
 
 | Row | Package | Job |
 |---|---|---|
-| `dsh-workflow-module` | `src-12453345_-dsh-workflow` | Declaration only. Exists so the browser half is discoverable — see [docs/PITFALLS.md](docs/PITFALLS.md#a-slash-in-a-loader-entry-name-drops-the-browser-half-silently). |
-| `dsh-workflow-core` | `src-12453345_-dsh-workflow/core` | The six model-facing tools, the phase machine, the approval gate. |
-| `dsh-workflow-panel` | `src-12453345_-dsh-workflow/panel` | Owns the panel namespace and the sidebar entry. |
+| `dsh-workflow-module` | `dsh-workflow-manager` | Declaration only. Exists so the browser half is discoverable — see [docs/PITFALLS.md](docs/PITFALLS.md#a-slash-in-a-loader-entry-name-drops-the-browser-half-silently). |
+| `dsh-workflow-core` | `dsh-workflow-manager/core` | The six model-facing tools, the phase machine, the approval gate. |
+| `dsh-workflow-panel` | `dsh-workflow-manager/panel` | Owns the panel namespace and the sidebar entry. |
 
 The host log line `dsh-workflow: core mounted. services: tools=yes, systemPrompt=yes, subagent=yes, settings=yes, approval=yes` confirms the mount.
 

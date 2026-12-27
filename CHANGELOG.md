@@ -22,6 +22,76 @@ live until it has been synced and DSH restarted.
 
 ## [0.5.5] — 2026-12-26
 
+### Changed — package identity is now `dsh-workflow-manager` (pre-first-publish rename)
+
+- **The package name is now `dsh-workflow-manager`** (unscoped). The former name was
+  `src-12453345_-dsh-workflow`, a workspace/directory-derived scaffold name. The rename happens
+  **before the first publish** and keeps version **0.5.5** — it is not a new release. `dsh-workflow`
+  is already taken on npm by another publisher; `dsh-workflow-manager` is the available public name.
+- **Runtime identity that did not change.** Loader row ids `dsh-workflow-module`,
+  `dsh-workflow-core` and `dsh-workflow-panel`, the tool names (`workflow_*`), the config
+  namespace/row ids, the per-project `.dsh/workflow.yml`, and persisted workflow state fields are
+  unchanged. User workflow data written under the old package name remains readable as-is.
+- **What did change.** `package.json` `name`, the three module specifiers in `cordis.patch.yml`
+  (bare, `/core`, `/panel`), the browser module id and the `plugins.row.config` key
+  (`dsh-workflow-manager#dsh-workflow-core`), the package name reported by `workflow_status`, and
+  the install, sync, tooling and test references. The `exports` map and the nested component
+  package names (`dsh-workflow-core`, `dsh-workflow-panel`) stay the same. No compatibility alias
+  for the old package name is provided.
+- **Existing installs must migrate.** In any DSH profile that already depends on this plugin,
+  replace the old package dependency key `src-12453345_-dsh-workflow` with
+  `dsh-workflow-manager` and remove/reinstall the old installed copy. Loader rows and workflow
+  data need no migration.
+- **Verification (repository-side, 2026-12-27).** `node run-unit-tests.mjs`: **861 tests, 859 pass,
+  0 fail, 2 skipped**; `node run-config-check.mjs` and `node run-smoke-test.mjs` pass. Covering
+  mutation harnesses passed with sources restored byte-for-byte: approval **80/80**, governance
+  **9/9**, handoff **9/9**, isolation **24/24**, state **6/6**, verification **27/27**, work-unit
+  **23/23**, constraint retirement (`mutation-check.mjs`) **28/28**. The three rendered-layout
+  harnesses (`mutation-check-client.mjs`, `mutation-check-panel.mjs`,
+  `mutation-check-project-tab.mjs`) need a headless Chromium-family browser; their baseline could
+  not start one in the authoring sandbox, so they were **NOT RUN**, not passed. The rendered plugin
+  page, sidebar entry/body and conversation tab still need confirmation on the deployed candidate.
+
+### Fixed — project tab could not read `.dsh/workflow.yml` on DSH 0.4.0-rc.1
+
+- **Root cause: a real host-contract change, not host corruption.** Since DSH 0.4.0-alpha.2 all six
+  `workspaceFiles` RPCs take `(sessionId, location: { path, hostId? }, ...)` and require an
+  absolute `location.path`. The project tab still called
+  `read(sessionId, '.dsh/workflow.yml', range, signal)` with the old relative string, so the current
+  gateway rejected the second argument on DSH 0.4.0-rc.1:
+  `workspaceFiles/read: wire field "location" failed boundary validation`.
+- **Fix (`lib/client.js`).** The browser half injects `sessions`, borrows the retained Session
+  (`ctx.sessions.binding(sessionId)?.session`), resolves the selected `workingDirectoryHost`
+  (`{ id, cwd }`) or the local `session.workingDirectory()` (falling back through the
+  `workingDirectory` projection and the list row on 0.3 hosts), joins `.dsh/workflow.yml` for
+  Windows drive, UNC and POSIX roots, and calls
+  `read(sessionId, { path, hostId? }, { limit: 400 }, signal)`. A missing or throwing
+  sessions/projection/list source degrades to a reported failure; no relative read is attempted.
+  The tab remains read-only.
+- **0.3.0-rc.5 compatibility retained.** A 0.3 host's second wire parameter is the string `path`
+  and accepts relative paths. Only a Remote failure with `error.code === 'gateway/input-invalid'`,
+  `details.endpoint === 'workspaceFiles/read'` and `details.field === 'path'` triggers ONE retry
+  with the old relative string shape; when `details` is absent, only the exact gateway old-`path`
+  message is accepted. A current-host `field: 'location'` failure is never retried and its original
+  error is surfaced; not-found, permission and transport failures are not retried either.
+  `package.json` engines and peer ranges are unchanged.
+- **Tests and tooling.** `test/status.test.mjs` adds 17 behavioral tests for path joining, Session
+  working-directory/host resolution (new and old hosts, throwing/missing services), the exact
+  request shape, structured legacy detection, the non-retry of `"location"` and other failures,
+  fallback error delivery, and AbortSignal. `tooling/mutation-check-project-tab.mjs` updates its
+  read-path anchors and adds 14 mutants (P58–P71) covering these rules.
+- **Verification (repository-side, 2026-12-27).** `node run-unit-tests.mjs`: **878 tests, 876 pass,
+  0 fail, 2 skipped**; `node run-config-check.mjs` and `node run-smoke-test.mjs` pass. The
+  non-browser covering harnesses passed with sources restored byte-for-byte: approval **80/80**,
+  governance **9/9**, handoff **9/9**, isolation **24/24**, state **6/6**, verification **27/27**,
+  work-unit **23/23**, constraint retirement (`mutation-check.mjs`) **28/28**. The updated
+  `mutation-check-project-tab.mjs` (72 anchors, including new mutants P58–P71) could not start its
+  headless Chromium baseline in the authoring sandbox, so its own verdict is **NOT RUN** (exit 2),
+  not a pass. A sandbox-mode check that skips the browser layout case caught each of P58–P71 with
+  its named test and restored the client byte-for-byte. This fix is not live-verified in the
+  rendered UI, and no new CI run is claimed; it awaits deployment/restart and the user's re-check
+  of the project tab.
+
 ### Fixed — Windows CI test portability for 8.3 short-name/long-path aliases (test-only)
 
 - **Two 0.5.4 tests compared raw path spellings.** On GitHub's Windows runners the host temp/session

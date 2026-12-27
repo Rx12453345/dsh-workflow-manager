@@ -29,7 +29,8 @@ The change under review was not at fault; the plugin's missing guard was.
 - The deploy helper (`deploy-p1.cmd`/`.ps1`).
 
 **What survived:** the remote at `0.2.0` (`479868f`), the installed plugin copy under
-`C:\Users\dengh\.dsh\plugins\src-12453345_-dsh-workflow`, the DSH **session logs**, and an older
+`C:\Users\dengh\.dsh\plugins\src-12453345_-dsh-workflow` (the package's name at the time; renamed to
+`dsh-workflow-manager` before first publish — see CHANGELOG 0.5.5), the DSH **session logs**, and an older
 `v0.1.0` tree under `%TEMP%`.
 
 ## 2. What was recovered, and by what method

@@ -452,7 +452,7 @@ workflow_gc action=add constraint={...}          # must ASK you; without confirm
 
 ### 4.6 The settings page (nested module switches)
 
-Open **Plugins → dsh-workflow → `dsh-workflow-core` → configuration**:
+Open **Plugins → dsh-workflow-manager → `dsh-workflow-core` → configuration**:
 
 - [ ] **the description row is one normal description** (`档位与开关、状态落盘、独立验收、审批强度。`)
       — **not** the full body. A full body there means the `view:"summary"` guard is broken

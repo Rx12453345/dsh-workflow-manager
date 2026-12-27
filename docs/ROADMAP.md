@@ -508,13 +508,18 @@ known defect — recorded so the next person does not read it as an unexplained 
 Items that matter before this becomes a publishable repository. Verified by reading
 `package.json` and listing the tree during this documentation pass.
 
-### `package.json` `name` is a workspace-scaffold name
-`"name": "src-12453345_-dsh-workflow"` — the directory-name-derived name, not a publishable package name.
-**Why it matters.** The README's install instructions and the `cordis.patch.yml` row names all reference
-this exact string, so renaming it is a coordinated change, not a find-and-replace.
-**What it would take.** Choose a name, then update `package.json`, `cordis.patch.yml`, both component
-`package.json` files, the README, `tooling/sync-to-profile.mjs`, and the recorded profile dependency path.
-Also decide on `"private": true`, which is present now.
+### `package.json` `name` — resolved by the pre-first-publish rename
+The workspace-scaffold name `src-12453345_-dsh-workflow` (directory-derived, not a publishable package
+name) was renamed to **`dsh-workflow-manager`** in the 0.5.5 pre-first-publish rename; `dsh-workflow`
+was unavailable on npm, while `dsh-workflow-manager` is the public name. See CHANGELOG 0.5.5
+(2026-12-26).
+**Why it mattered.** The README's install instructions and the `cordis.patch.yml` module specifiers all
+referenced the old scaffold string, so this was a coordinated change, not an unrelated find-and-replace.
+**What it took.** `package.json` name, the three `cordis.patch.yml` module specifiers, the browser module
+id and the `plugins.row.config` key, the name reported by `workflow_status`, the README, `tooling/`,
+tests and docs. The nested component package names (`dsh-workflow-core`, `dsh-workflow-panel`), the
+`exports` map and every Loader row id stay unchanged; no compatibility alias was added. An already
+installed profile must migrate its dependency key and installed copy to the new package name.
 
 ### `package.json` `files` is incomplete for a documentation-bearing repo
 `["lib", "tooling", "cordis.patch.yml", "README.md"]`. `tooling/` is now shipped deliberately — the

@@ -2141,9 +2141,9 @@ const PACKAGE_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
  */
 function makeProfileFixture() {
   const profile = mkdtempSync(join(tmpdir(), 'dsh-wf-profile-'))
-  const packageDir = join(profile, 'node_modules', 'src-12453345_-dsh-workflow')
+  const packageDir = join(profile, 'node_modules', 'dsh-workflow-manager')
   const sibling = join(profile, 'node_modules', 'dsh-ops')
-  const prefixTwin = join(profile, 'node_modules', 'src-12453345_-dsh-workflow-evil')
+  const prefixTwin = join(profile, 'node_modules', 'dsh-workflow-manager-evil')
   for (const dir of [packageDir, sibling, prefixTwin]) {
     mkdirSync(join(dir, 'lib'), { recursive: true })
     writeFileSync(join(dir, 'lib', 'index.js'), '// planted\n', 'utf8')

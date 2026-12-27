@@ -78,6 +78,19 @@ const TEST_UNKNOWN = 'the approval mirror reports UNKNOWN rather than a guessed 
 const TEST_EVALNOTE = 'an evaluator section the host would refuse is marked, not silently printed'
 const TEST_ASIDE = 'the aside under a value is shown only when it says something'
 const TEST_DICT = 'every key the tab renders exists in BOTH dictionaries, and the computed ones interpolate'
+// The workspaceFiles address contract (DSH 0.4.0-alpha.2+ WorkspaceLocation, plus the one
+// legacy retry for a 0.3.0-rc.5 host whose second wire parameter is still the string path).
+const TEST_INJECT = 'the project tab injects sessions so it can address the Session working directory'
+const TEST_PATH_JOIN = 'projectFilePath joins the workflow file onto Windows, UNC and POSIX absolute directories'
+const TEST_LOCATION_HOST = 'projectReadLocation prefers the selected workingDirectoryHost and its cwd'
+const TEST_LOCATION_LOCAL = 'projectReadLocation uses session.workingDirectory before projections and list rows'
+const TEST_LOCATION_FALLBACK = 'projectReadLocation falls back through old-host projections and list rows'
+const TEST_REQUEST = 'the project read requests a WorkspaceLocation with the absolute path and selected host'
+const TEST_LEGACY = 'the project read retries the legacy string shape only for the old path-field boundary failure'
+const TEST_LEGACY_DETAILS = 'the project read trusts structured gateway details for the old path field'
+const TEST_CURRENT = 'the project read does not retry a current location-field boundary failure'
+const TEST_LEGACY_REFUSAL = 'the project read surfaces a legacy retry refusal through the existing failure handler'
+const TEST_NO_CWD = 'the project read reports a missing working directory without issuing a relative read'
 
 const MUTANTS = [
   {
@@ -107,15 +120,15 @@ const MUTANTS = [
   {
     id: 'P3',
     what: 'the read stops addressing the file through the Session (sessionId dropped, so it is read through the wrong authority)',
-    find: `        pending = read(sessionId, PROJECT_FILE, { limit: PROJECT_FILE_LINES }, controller?.signal)`,
-    replace: `        pending = read(PROJECT_FILE, { limit: PROJECT_FILE_LINES }, controller?.signal)`,
+    find: `      const request = [sessionId, location, { limit: PROJECT_FILE_LINES }, signal]`,
+    replace: `      const request = [location, { limit: PROJECT_FILE_LINES }, signal]`,
     must: [TEST_BODY],
   },
   {
     id: 'P4',
     what: 'the range object is dropped, so the argument count no longer matches the descriptor',
-    find: `        pending = read(sessionId, PROJECT_FILE, { limit: PROJECT_FILE_LINES }, controller?.signal)`,
-    replace: `        pending = read(sessionId, PROJECT_FILE, controller?.signal)`,
+    find: `      const request = [sessionId, location, { limit: PROJECT_FILE_LINES }, signal]`,
+    replace: `      const request = [sessionId, location, signal]`,
     must: [TEST_BODY],
   },
   {
@@ -548,6 +561,115 @@ const MUTANTS = [
         \`共 \${project} 项本工程覆盖 · \${inherited} 项继承自默认值 · \${unknown} 项未知\`,`,
     replace: `      projectConfigSummary: () => '共 {project} 项本工程覆盖 · {inherited} 项继承自默认值 · {unknown} 项未知',`,
     must: [TEST_DICT],
+  },
+  // -------------------------------------------------------------------------
+  // THE WORKSPACEFILES ADDRESS CONTRACT. DSH 0.4.0-alpha.2+ takes a WorkspaceLocation
+  // ({ path, hostId? }) with an absolute path; 0.3.0-rc.5 takes the old string `path` and
+  // accepts a relative value. Each mutant targets one rule the address tests drive.
+  // -------------------------------------------------------------------------
+  {
+    id: 'P58',
+    what: 'the read passes the relative project path string as the argument instead of the WorkspaceLocation object',
+    find: `      const request = [sessionId, location, { limit: PROJECT_FILE_LINES }, signal]`,
+    replace: `      const request = [sessionId, PROJECT_FILE, { limit: PROJECT_FILE_LINES }, signal]`,
+    must: [TEST_REQUEST],
+  },
+  {
+    id: 'P59',
+    what: 'the read ignores the selected execution host and sends only a local path',
+    find: `      if (host !== undefined) return { path: projectFilePath(host.cwd), hostId: host.id }`,
+    replace: `      if (host !== undefined) return { path: projectFilePath(host.cwd) }`,
+    must: [TEST_LOCATION_HOST],
+  },
+  {
+    id: 'P60',
+    what: 'the read stops resolving the Session local working directory, so the new host receives no absolute path',
+    find: `        if (typeof session?.workingDirectory === 'function') rememberLocal(session.workingDirectory())`,
+    replace: `        if (typeof session?.workingDirectory === 'function') rememberLocal(undefined)`,
+    must: [TEST_LOCATION_LOCAL],
+  },
+  {
+    id: 'P61',
+    what: 'the legacy retry guard is removed, so an old host rejecting the location object can never be read',
+    find: `        if (!first.failed && legacyWorkspaceReadFailure(first.result)) {`,
+    replace: `        if (false) {`,
+    must: [TEST_LEGACY],
+  },
+  {
+    id: 'P62',
+    what: 'every failed read is classified as the old path-shape failure (a current location failure would be retried and masked)',
+    find: `    function legacyWorkspaceReadFailure(result) {`,
+    replace: `    function legacyWorkspaceReadFailure(result) {
+      return true`,
+    must: [TEST_CURRENT],
+  },
+  {
+    id: 'P63',
+    what: 'the old-host Session projection fallback for workingDirectory is dropped',
+    find: `        rememberLocal(face?.getSnapshot?.())`,
+    replace: `        rememberLocal(undefined)`,
+    must: [TEST_LOCATION_FALLBACK],
+  },
+  {
+    id: 'P64',
+    what: 'the list row cwd fallback is dropped, so a Session whose only directory hint is the row cannot be read',
+    find: `      rememberLocal(row?.cwd)`,
+    replace: `      rememberLocal(undefined)`,
+    must: [TEST_LOCATION_FALLBACK],
+  },
+  {
+    id: 'P65',
+    what: 'the selected host cwd is ignored in favour of the local directory (wrong file on a remote execution host)',
+    find: `      if (host !== undefined) return { path: projectFilePath(host.cwd), hostId: host.id }`,
+    replace: `      if (false) return { path: projectFilePath(host.cwd), hostId: host.id }`,
+    must: [TEST_LOCATION_HOST],
+  },
+  {
+    id: 'P66',
+    what: 'sessions is dropped from inject, so the browser context cannot resolve the file coordinates',
+    find: `    const inject = ['slots', 'locale', 'configForms', 'sessions', 'remote.workspaceFiles']`,
+    replace: `    const inject = ['slots', 'locale', 'configForms', 'remote.workspaceFiles']`,
+    must: [TEST_INJECT],
+  },
+  {
+    id: 'P67',
+    what: 'the POSIX join keeps a trailing slash (or doubles the root slash) instead of stripping it',
+    find: `        const base = cwd.replace(/\\/+$/, '')`,
+    replace: `        const base = cwd`,
+    must: [TEST_PATH_JOIN],
+  },
+  {
+    id: 'P68',
+    what: 'Windows/UNC directories take the POSIX branch and get the wrong separator',
+    find: `      if (cwd.startsWith('/')) {`,
+    replace: `      if (true) {`,
+    must: [TEST_PATH_JOIN],
+  },
+  {
+    id: 'P69',
+    what: 'the old structured details signal is ignored (the message fallback alone cannot identify every old-host rejection)',
+    find: `      const details = error.details
+      if (details !== undefined) {
+        if (details === null || typeof details !== 'object') return false
+        return details.endpoint === 'workspaceFiles/read' && details.field === 'path'
+      }`,
+    replace: `      const details = undefined`,
+    must: [TEST_LEGACY_DETAILS],
+  },
+  {
+    id: 'P70',
+    what: 'a missing working directory no longer stops the read, so a relative/undefined location is sent instead of reporting why',
+    find: `      if (location === undefined || location.path === undefined) {`,
+    replace: `      if (false) {`,
+    must: [TEST_NO_CWD],
+  },
+  {
+    id: 'P71',
+    what: 'a refused legacy retry is silently dropped instead of reaching the existing failure handler',
+    find: `            if (second.failed) fail(second.error)
+            else settle(second.result)`,
+    replace: `            if (second.failed) fail(second.error)`,
+    must: [TEST_LEGACY_REFUSAL],
   },
 ]
 

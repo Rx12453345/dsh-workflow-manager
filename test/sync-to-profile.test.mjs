@@ -62,7 +62,7 @@ test('sync-to-profile --check prints the EOL-only line and counts it as identica
   t.after(() => rmSync(scratch, { recursive: true, force: true }))
   const src = join(scratch, 'src')
   const profile = join(scratch, 'profile')
-  const installed = join(profile, 'node_modules', 'src-12453345_-dsh-workflow')
+  const installed = join(profile, 'node_modules', 'dsh-workflow-manager')
   mkdirSync(join(src, 'lib'), { recursive: true })
   mkdirSync(join(installed, 'lib'), { recursive: true })
   writeFileSync(join(src, 'lib', 'app.js'), 'export const x = 1\n')

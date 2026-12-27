@@ -35,7 +35,7 @@ import { planSync } from './sync-plan.mjs'
 
 const SRC = process.env.DSH_WORKFLOW_SRC ?? resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const PROFILE_DIR = process.env.DSH_PROFILE_DIR ?? join(homedir(), '.dsh', 'profiles', 'desktop')
-const DST = join(PROFILE_DIR, 'node_modules', 'src-12453345_-dsh-workflow')
+const DST = join(PROFILE_DIR, 'node_modules', 'dsh-workflow-manager')
 
 /**
  * Everything the runtime needs. `tooling/` is shipped because `lib/review.js` reads the

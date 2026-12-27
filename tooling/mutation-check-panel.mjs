@@ -219,10 +219,10 @@ const MUTANTS = [
     // The previous shape, restored verbatim: the second entry point that made the SAME
     // form appear twice on the bundle's page (the duplicate the user asked to remove).
     // The one-page test counts registration KEYS, so a second key fails it.
-    find: `      for (const row of [{ rowId: ENTRY_ID, key: 'src-12453345_-dsh-workflow#dsh-workflow-core' }]) {`,
+    find: `      for (const row of [{ rowId: ENTRY_ID, key: 'dsh-workflow-manager#dsh-workflow-core' }]) {`,
     replace: `      for (const row of [
-        { rowId: ENTRY_ID, key: 'src-12453345_-dsh-workflow#dsh-workflow-core' },
-        { rowId: PANEL_ENTRY_ID, key: 'src-12453345_-dsh-workflow#dsh-workflow-panel' },
+        { rowId: ENTRY_ID, key: 'dsh-workflow-manager#dsh-workflow-core' },
+        { rowId: PANEL_ENTRY_ID, key: 'dsh-workflow-manager#dsh-workflow-panel' },
       ]) {`,
     must: ['exactly ONE row carries the configuration page, and the switch survives on it'],
   },

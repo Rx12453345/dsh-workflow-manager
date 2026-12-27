@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const PROFILE_DIR = process.env.DSH_PROFILE_DIR ?? join(homedir(), '.dsh', 'profiles', 'desktop')
-const PACKAGE_DIR = join(PROFILE_DIR, 'node_modules', 'src-12453345_-dsh-workflow')
+const PACKAGE_DIR = join(PROFILE_DIR, 'node_modules', 'dsh-workflow-manager')
 const INSTALLED = pathToFileURL(join(PACKAGE_DIR, 'lib', 'index.js')).href
 
 /** The host's own predicate, copied from dsh-app-boot `isNativeConfigSchema`. */
