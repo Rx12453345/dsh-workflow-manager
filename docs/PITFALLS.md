@@ -7,6 +7,11 @@ reasoning, nothing tested it). The README is the operating manual; this file is 
 Sources are line numbers in `NEXT-STEPS.md`, the development journal (Chinese). Where a fact comes from
 elsewhere, the source says so.
 
+> **Provenance (2026-12-27).** `NEXT-STEPS.md` is a **non-tracked historical journal**; its line
+> references are kept only to date each entry and cannot be opened from a clone. This file is a dated
+> failure record, not a live status page: current verified/unverified state is in
+> [ROADMAP.md](ROADMAP.md) (see also [README.md](../README.md#verification-status)).
+
 ---
 
 ## 1. Host facts and the client bundle
@@ -49,7 +54,7 @@ so probe by shape, not by non-nullness. **VERIFIED on the real host** — see A1
 `startActivation` takes the spec fields at the top level (`{ provider, label, prompt, parent,
 signal, delivery, maxDepth }`; `SubagentActivationSpec extends Omit<SubagentStartRequest,
 'label' | 'signal'>`). `outputSchema` is added only when the selected provider advertises
-`capabilities.outputSchema: true`; the current alpha host removed the field altogether. Passing the
+`capabilities.outputSchema: true`; the 0.4.0-alpha.2 host line removed the field altogether. Passing the
 older `{ provider, request: { prompt, parent, … } }` shape leaves
 `spec.parent` **undefined**, and the host throws `TypeError` on `spec.parent.id` — so every review
 came back `unavailable` with a one-line message, on a host where the service was plainly present.
@@ -70,16 +75,18 @@ still 0.3.0-rc.5 (a prerelease), whose published providers still advertise
 `capabilities.outputSchema: true` and return `result.structured`. Deleting the old fields outright
 would regress that stable line. Fix: choose per call from
 `subagents.getProvider(provider)?.capabilities?.outputSchema === true`, never from a DSH version
-string. Stable (true): send `outputSchema` and read `result.structured`; current alpha
-(absent/false/error): omit `outputSchema`, embed a JSON-only final-response contract generated from
+string. Stable (true): send `outputSchema` and read `result.structured`; text path
+(capability absent/false/error; first live-tested on 0.4.0-alpha.2): omit `outputSchema`, embed a
+JSON-only final-response contract generated from
 `REVIEW_OUTPUT_SCHEMA`, and parse the final text blocks. The text parser tolerates **only** raw
 JSON or one whole-reply Markdown JSON code fence (tagged `json` or untagged); prose mixed with
 JSON, multiple fences and non-object JSON fail closed, and a prose "pass" is never a pass.
-**VERIFIED offline** by both-shaped unit and smoke tests, and **live on alpha.2**: 0.5.1 was
-deployed to the running DSH 0.4.0-alpha.2 host and a real post-restart `workflow_review`
-passed with overall 9.14, parsed from the reviewer's final text. Stable DSH 0.3.0-rc.5 is
-still **not installed or live-tested** (published provider contract and stable-shaped unit
-tests only).
+**VERIFIED offline** by both-shaped unit and smoke tests, and **live on alpha.2 (historical)**:
+0.5.1 was deployed to the running DSH 0.4.0-alpha.2 host and a real post-restart `workflow_review`
+passed with overall 9.14, parsed from the reviewer's final text. The **current live-tested host is
+DSH 0.4.0-rc.1** (0.5.5 deployed and confirmed after restart on 2026-12-27); alpha.2 is the earlier
+host line, not the current one. Stable DSH 0.3.0-rc.5 is still **not installed or live-tested**
+(published provider contract and stable-shaped unit tests only).
 
 **Round 1 hardening (0.5.2, later deployed and live-verified on alpha.2).** On the
 alpha text path the parsed raw reviewer object is now validated against
@@ -127,7 +134,10 @@ unchanged. This is plugin-side only: the host sandbox root/default tool cwd are 
 real project remains protected by the snapshot/fence/restore transaction. A host/provider that
 returns no child identity yields no scope and falls back to the previous outside-project
 classification. Verified by unit tests, covering mutation harnesses and independent review;
-0.5.4 is not yet deployed or live-tested in this release commit.
+0.5.4's repository verification was recorded at its own commit; the later 0.5.5 build, which contains
+this fix, was deployed to DSH 0.4.0-rc.1 and restarted on 2026-12-27, after which the settings page,
+the sidebar entry and the project tab were confirmed working. Stable DSH 0.3.0-rc.5 remains **not
+installed or live-tested**.
 
 **A start failure keeps four REAL frames.** The detail appended `error.stack.split('\n').slice(0, 4)`,
 and an Error's stack begins with its `"<Name>: <message>"` header — so one of the four slots
@@ -603,7 +613,10 @@ line, where before they could not start the child. `test/child-output.test.mjs` 
 status, spawn failure and large output. The UI harnesses are **NOT RUN in-sandbox** — they launch
 Chromium for the layout test, and now say so with exit 2 (naming the browser) instead of counting that
 red as a caught mutant — so `mutation-check-client/-panel/-project-tab` still need a normal terminal for
-the end-to-end mutant counts.
+the end-to-end mutant counts. On **2026-12-27** the user ran all three in a normal terminal on 0.5.5
+and all three reported **CAUGHT** (project-tab: 71/71 killable mutants caught, 1 declared
+behaviourally equivalent, 0 missed; 72 defined); that is a dated result, and an in-sandbox run
+still reports `NOT RUN` (exit 2).
 
 ### Restoration verification is weaker than it looks
 `mutation-check-approval.mjs` judged restoration **indirectly** (unit + smoke go green after rollback) and
@@ -870,12 +883,15 @@ calls are **no longer** subject to step 4's `RISKY_TEXT` and step 6's external-l
 deliberate, because those scan the **payload text**, and a deployment's payload *is* this plugin's own
 source containing its own trigger words. **VERIFIED** — M47–M61 caught. `NEXT-STEPS.md:2546–2556, 2790`.
 
-### The exemption cannot authorise its own first deployment
-The copy running the gate is the **old copy in the profile** (`file:` dependencies are copies) and predates
-the exemption, so the first deployment still needs one **out-of-band copy** — a human, or a session the gate
-does not govern; after that the loop closes. Also, **never copy part of the files**: `lib/tools.js` depends
-on `lib/work-unit.js`, and omitting the latter makes `tools.js` fail at import, so the tool surface
-vanishes. **VERIFIED.** `NEXT-STEPS.md:2633–2638`; `TESTING.md:45–61`.
+### The exemption could not authorise its own first deployment (historical bootstrap)
+The copy running the gate was the **old copy in the profile** (`file:` dependencies are copies) and
+predated the exemption, so the first deployment needed one **out-of-band copy** — a human, or a
+session the gate does not govern; after that the loop closed. The running 0.5.5 copy already contains
+the exemption (shipped in 0.2.0, deployed with 0.3.0), so per-file self-deployment into its own
+package is now authorised with an audit record; `sync-to-profile.mjs` remains refused as an opaque
+script. Also, **never copy part of the files**: `lib/tools.js` depends on `lib/work-unit.js`, and
+omitting the latter makes `tools.js` fail at import, so the tool surface vanishes. **VERIFIED.**
+`NEXT-STEPS.md:2633–2638`; `TESTING.md` §0.2.
 
 ### A whole-file `write` of `lib/approval.js` passes by coincidence
 The file's own body contains both sample literal classes — `SECRET_VALUE_PATTERNS`' session-cookie name and

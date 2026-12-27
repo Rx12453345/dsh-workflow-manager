@@ -39,18 +39,23 @@ live until it has been synced and DSH restarted.
   package names (`dsh-workflow-core`, `dsh-workflow-panel`) stay the same. No compatibility alias
   for the old package name is provided.
 - **Existing installs must migrate.** In any DSH profile that already depends on this plugin,
-  replace the old package dependency key `src-12453345_-dsh-workflow` with
-  `dsh-workflow-manager` and remove/reinstall the old installed copy. Loader rows and workflow
-  data need no migration.
-- **Verification (repository-side, 2026-12-27).** `node run-unit-tests.mjs`: **861 tests, 859 pass,
+  replace the old package name `src-12453345_-dsh-workflow` with `dsh-workflow-manager` in the
+  **dependency key**, in the **`dsh.profile.bundles`** array, and in any **cordis module name**
+  that names the old package; remove the old installed copy and its stale **lockfile** entry,
+  then reinstall. Loader row ids and `.dsh/` workflow data need no migration; the settings
+  configuration row id remains `dsh-workflow-core`.
+- **Verification (repository-side, at the time of the rename; later results below).**
+  `node run-unit-tests.mjs`: **861 tests, 859 pass,
   0 fail, 2 skipped**; `node run-config-check.mjs` and `node run-smoke-test.mjs` pass. Covering
   mutation harnesses passed with sources restored byte-for-byte: approval **80/80**, governance
   **9/9**, handoff **9/9**, isolation **24/24**, state **6/6**, verification **27/27**, work-unit
   **23/23**, constraint retirement (`mutation-check.mjs`) **28/28**. The three rendered-layout
   harnesses (`mutation-check-client.mjs`, `mutation-check-panel.mjs`,
   `mutation-check-project-tab.mjs`) need a headless Chromium-family browser; their baseline could
-  not start one in the authoring sandbox, so they were **NOT RUN**, not passed. The rendered plugin
-  page, sidebar entry/body and conversation tab still need confirmation on the deployed candidate.
+  not start one in the authoring sandbox, so at the time of that repository-side run they were
+  **NOT RUN**, not passed, and the rendered plugin page, sidebar entry/body and conversation tab
+  were still awaiting confirmation on the deployed candidate. Later normal-terminal runs and the
+  deployed-host confirmation are recorded under "Final verification status (2026-12-27)" below.
 
 ### Fixed — project tab could not read `.dsh/workflow.yml` on DSH 0.4.0-rc.1
 
@@ -80,17 +85,20 @@ live until it has been synced and DSH restarted.
   request shape, structured legacy detection, the non-retry of `"location"` and other failures,
   fallback error delivery, and AbortSignal. `tooling/mutation-check-project-tab.mjs` updates its
   read-path anchors and adds 14 mutants (P58–P71) covering these rules.
-- **Verification (repository-side, 2026-12-27).** `node run-unit-tests.mjs`: **878 tests, 876 pass,
+- **Verification (repository-side, at the time of this fix; later results below).**
+  `node run-unit-tests.mjs`: **878 tests, 876 pass,
   0 fail, 2 skipped**; `node run-config-check.mjs` and `node run-smoke-test.mjs` pass. The
   non-browser covering harnesses passed with sources restored byte-for-byte: approval **80/80**,
   governance **9/9**, handoff **9/9**, isolation **24/24**, state **6/6**, verification **27/27**,
   work-unit **23/23**, constraint retirement (`mutation-check.mjs`) **28/28**. The updated
   `mutation-check-project-tab.mjs` (72 anchors, including new mutants P58–P71) could not start its
-  headless Chromium baseline in the authoring sandbox, so its own verdict is **NOT RUN** (exit 2),
-  not a pass. A sandbox-mode check that skips the browser layout case caught each of P58–P71 with
-  its named test and restored the client byte-for-byte. This fix is not live-verified in the
-  rendered UI, and no new CI run is claimed; it awaits deployment/restart and the user's re-check
-  of the project tab.
+  headless Chromium baseline in the authoring sandbox, so at the time of that record its own
+  verdict was **NOT RUN** (exit 2), not a pass. A sandbox-mode check that skips the browser layout
+  case caught each of P58–P71 with its named test and restored the client byte-for-byte. At that
+  point the fix was not yet live-verified in the rendered UI and no new CI run was claimed; it
+  awaited deployment/restart and the user's re-check of the project tab. Later that day it was
+  deployed to DSH 0.4.0-rc.1, restarted and re-checked, and CI run 52071558945 passed — see the
+  final status below.
 
 ### Fixed — Windows CI test portability for 8.3 short-name/long-path aliases (test-only)
 
@@ -116,7 +124,32 @@ live until it has been synced and DSH restarted.
   pipe/browser skips). `run-config-check.mjs` and `run-smoke-test.mjs` pass. The covering approval
   (80/80) and isolation (24/24) mutation harnesses pass with sources restored byte-for-byte. This
   is a repository-side hotfix: the 0.5.4 live deployment/acceptance status is not changed or
-  claimed here, and a new CI run on the pushed hotfix commit remains the final confirmation.
+  claimed here; at the time of this test-only hotfix record a new CI run on the pushed commit was
+  still the final confirmation. CI run 52071558945 later passed on Node 22 and Node 24 — see below.
+
+### Final verification status (2026-12-27, after the records above)
+
+- **Live deployment on DSH 0.4.0-rc.1.** 0.5.5 was deployed to the running host and restarted; the
+  running banner reports **v0.5.5**. The settings page, the sidebar entry and the project tab were
+  confirmed working. The project tab reads this project's `.dsh/workflow.yml` and displays the
+  effective configuration, with no `location` boundary-validation error. The earlier alpha.2 live
+  results (0.5.0–0.5.3) remain historical evidence for the alpha text path only.
+- **UI mutation harnesses.** In a normal terminal with a Chromium-family browser, the user ran
+  `mutation-check-client.mjs`, `mutation-check-panel.mjs` and `mutation-check-project-tab.mjs` on
+  0.5.5; **all three reported CAUGHT with no failures** (project-tab: 71/71 killable mutants
+  caught, 1 declared behaviourally equivalent, 0 missed; 72 defined). These supersede the
+  "NOT RUN / awaits confirmation" statements in the two dated
+  repository-side records above, which were accurate when written. An authoring-sandbox run of
+  those three still prints `NOT RUN` (exit 2), which is not a pass.
+- **Unit suite in a normal terminal.** The user re-ran the unit suite on 0.5.5 in a normal
+  terminal: passed, 0 failures.
+- **CI.** GitHub Actions run **52071558945**: `Node 22 on Windows` and `Node 24 on Windows` both
+  **succeeded** (unit suite, smoke test, config check). This closes the "new CI run remains the
+  final confirmation" note in the Windows-CI-portability record above.
+- **Still not live-tested.** Stable DSH 0.3.0-rc.5 remains declared and source-contract/unit-tested
+  only; DSH 0.3.0-rc.3 is not supported. The `verification.policy=enforced` host path, a remote
+  execution-host project-tab read, registry installation and the package metadata gaps remain open
+  as recorded in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## [0.5.4] — 2026-12-26
 

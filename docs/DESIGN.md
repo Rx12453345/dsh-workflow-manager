@@ -578,8 +578,10 @@ the anchor. An unresolvable anchor disables the exemption and says so. The branc
 exfiltration detection, so a self-deployment *lookalike* that is really exfiltration stays `high` and is
 still refused. Every unreadable input fails closed.
 
-It also cannot authorise its own **first** deployment: the copy running the gate predates the exemption.
-That first copy must be performed out of band. See [ROADMAP.md](ROADMAP.md).
+**Historical bootstrap note:** a copy that predates the exemption cannot authorise its own **first**
+deployment; that first copy had to be performed out of band. The exemption shipped in 0.2.0 and was
+deployed with 0.3.0, so the current 0.5.5 installed copy can authorise per-file self-deployments
+(the sync script remains refused as opaque). See [ROADMAP.md](ROADMAP.md).
 
 ### 11.3 Why the cross-check is evidence, not a security boundary
 

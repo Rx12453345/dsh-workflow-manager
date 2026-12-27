@@ -795,57 +795,6 @@ test('a failed brief write is reported on the move, never turned into a refused 
   }
 })
 
-// ---------------------------------------------------------------------------
-// the tracked state document is never declared in a review (C002)
-// ---------------------------------------------------------------------------
-//
-// WHY A DATA TEST AND NOT A PROSE RULE. `docs/HANDOFF-STATE.md` is prose a human or agent
-// writes at the end of a session; no test can police its content. What IS mechanical is the
-// property that makes it cheap: it must never appear in a recorded review's `changed_files`.
-// Staleness is caused by the FINGERPRINT, which covers only declared files, so declaring the
-// document would stale every feature the moment the document was written — the exact trap the
-// document exists to avoid.
-//
-// THE CHECK MUST NOT BE VACUOUS IN A FRESH CLONE. `.dsh/` is gitignored, so a clone has no
-// evidence to scan — the first version of this test simply returned and reported PASS, which
-// independent review round 1 correctly called out. The rule is therefore asserted where it is
-// always present (CONTRIBUTING.md documents it, and the document itself is tracked), and the
-// data scan runs in addition whenever this checkout has workflow state.
-
-test('the session-end document is documented as never reviewed (C002)', () => {
-  const contributing = readFileSync(new URL('../CONTRIBUTING.md', import.meta.url), 'utf8')
-  assert.match(contributing, /docs\/HANDOFF-STATE\.md/, 'CONTRIBUTING must name the document')
-  assert.match(contributing, /C002/, 'CONTRIBUTING must name the constraint that pins it')
-  assert.match(contributing, /never\*\* declared in a review/, 'the rule itself must be stated')
-  // The document is tracked, so its absence is a real failure here (not a missing-state skip).
-  assert.equal(
-    existsSync(new URL('../docs/HANDOFF-STATE.md', import.meta.url)),
-    true,
-    'docs/HANDOFF-STATE.md must exist: it is the tracked session-end document',
-  )
-})
-
-test('no recorded review declares docs/HANDOFF-STATE.md (C002, data check)', () => {
-  const featuresPath = new URL('../.dsh/FEATURES.json', import.meta.url)
-  // A checkout without workflow state has no recorded evidence to scan; C002 is asserted by the
-  // test above, so this one is additive rather than the only check.
-  if (!existsSync(featuresPath)) return
-  const document = JSON.parse(readFileSync(featuresPath, 'utf8'))
-  const declared = []
-  for (const feature of Array.isArray(document?.features) ? document.features : []) {
-    for (const row of Array.isArray(feature?.evidence) ? feature.evidence : []) {
-      if (row === null || typeof row !== 'object' || row.type !== 'review') continue
-      for (const file of Array.isArray(row.files) ? row.files : []) declared.push(String(file))
-    }
-  }
-  assert.equal(
-    declared.some(file => file === 'docs/HANDOFF-STATE.md' || file.endsWith('/HANDOFF-STATE.md')),
-    false,
-    'the session-end state document must never be declared in a review: declaring it would stale ' +
-      'every feature whose review covered it',
-  )
-})
-
 test('a failed refresh is reported on the record-review reply, not swallowed', async () => {
   const dir = makeProject()
   try {

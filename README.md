@@ -47,9 +47,11 @@ The plugin is developed in a workspace, but the DSH profile lives outside it, so
 
    **Renamed before first publish (0.5.5).** This package was previously named
    `src-12453345_-dsh-workflow`. There is no compatibility alias: in an existing profile, replace
-   that dependency key (and its old installed copy) with `dsh-workflow-manager`. Loader row ids
-   (`dsh-workflow-module`, `dsh-workflow-core`, `dsh-workflow-panel`) and workflow data under
-   `.dsh/` are unchanged.
+   the old package name with `dsh-workflow-manager` in the **dependency key**, in the
+   **`dsh.profile.bundles`** array, and in any **cordis module name** that names the old package;
+   also remove the old installed copy and its stale **lockfile** entry, then reinstall. Loader row
+   ids (`dsh-workflow-module`, `dsh-workflow-core`, `dsh-workflow-panel`), the settings config row
+   id (`dsh-workflow-core`) and workflow data under `.dsh/` are unchanged.
 
 2. Add the package name to the profile's `bundles` array, alongside the other bundles.
 
@@ -70,32 +72,35 @@ The two supported DSH lines use different reviewer output contracts. The plugin 
 one per review from the selected provider's advertised capability; it does **not** check
 a DSH version string.
 
-- **Stable line (DSH 0.3.0-rc.5 — the npm `latest`/`next` version at audit time):** the
-  `spawn` provider advertises `capabilities.outputSchema: true`; the request carries
-  `outputSchema` and the terminal result returns `result.structured`. That native path is
-  retained unchanged. It is covered by stable-shaped unit tests against the published
-  provider contract only; it is **not installed or live-tested**.
-- **Current alpha line (DSH 0.4.0-alpha.2):** `outputSchema` and `structured` were
-  removed. The request omits `outputSchema`, the reviewer prompt embeds a JSON-only
-  final-response contract generated from `REVIEW_OUTPUT_SCHEMA`, and the verdict is
+- **Stable line (DSH 0.3.0-rc.5):** the `spawn` provider advertises
+  `capabilities.outputSchema: true`; the request carries `outputSchema` and the terminal result
+  returns `result.structured`. That native path is retained unchanged. It is covered by
+  stable-shaped unit tests against the published provider contract only; it is **not installed
+  or live-tested**.
+- **0.4 line (live-tested on DSH 0.4.0-rc.1 — current):** DSH 0.4.0-alpha.2 removed
+  `outputSchema` and `structured`. The request omits `outputSchema`, the reviewer prompt embeds
+  a JSON-only final-response contract generated from `REVIEW_OUTPUT_SCHEMA`, and the verdict is
   parsed from the final text blocks (raw JSON, or one whole-reply JSON fence).
 
-The alpha.2 failure was reproduced with a live read-only `workflow_review` probe under
-0.5.0. **0.5.1 and 0.5.2 were deployed to the running alpha.2 host and live-reviewed after
-restarts: real `workflow_review` calls passed with overall 9.14, parsed from the reviewer's
-final text** — the alpha text path is live verified. **0.5.2 added schema validation of the
-parsed raw object before normalisation (fail closed) and a bounded corrective retry** for an
-unparseable or schema-invalid completed reply on that alpha path, sharing the existing
-2-attempt ceiling with transient `error`/`aborted` retries; a payload with high scores but a
-missing/extra/wrong-typed field or a bad `severity` enum can never pass. **0.5.3** was deployed
-to the running DSH 0.4.0-alpha.2 host and live-verified after a restart: the running status banner
-reports **v0.5.3**, the process started with main **21:10:24** and helper **21:10:30** (~6 s), and
-the two pending ~11 MB review snapshots left by the earlier cleanup were removed automatically
-after the restart — the pending list became empty. **0.5.4** is the formal reviewer-workdir
-approval fix described below; this release commit records its repository verification, while
-the installed copy still needs the root deployment/restart and live verification. The stable
-RC.5 path remains not installed or live-tested. `package.json` declares `engines.dsh` covering
-both lines.
+**Live status (2026-12-27).** **0.5.5 is deployed to the running DSH 0.4.0-rc.1 host and was
+confirmed after a restart**: the settings page, the sidebar entry and the project tab were
+seen working, and the project tab read this project's `.dsh/workflow.yml` and displayed the
+effective configuration with no `location` boundary-validation error. GitHub Actions CI run
+**52071558945** passed on **Node 22** and **Node 24** (Windows): unit suite, smoke test and
+config check. This deployed build contains both the 0.5.4 reviewer-workdir approval fix and
+the 0.5.5 project-tab read fix. The stable RC.5 path remains not installed or live-tested;
+DSH 0.3.0-rc.3 is not supported. `package.json` declares `engines.dsh` covering both supported
+lines.
+
+**Historical alpha.2 live verification (0.5.0–0.5.3).** The alpha.2 failure was reproduced
+with a live read-only `workflow_review` probe under 0.5.0. **0.5.1 and 0.5.2 were deployed to
+the then-running alpha.2 host and live-reviewed after restarts: real `workflow_review` calls
+passed with overall 9.14, parsed from the reviewer's final text.** 0.5.2 added schema
+validation of the parsed raw object before normalisation (fail closed) and a bounded corrective
+retry, sharing the existing 2-attempt ceiling with transient `error`/`aborted` retries.
+**0.5.3** was deployed to that alpha.2 host and live-verified after a restart (banner
+**v0.5.3**, pending ~11 MB review snapshots removed automatically). These are historical results
+on the earlier DSH 0.4.0-alpha.2 line; the current live-tested host is DSH 0.4.0-rc.1.
 
 **Reviewer workdir and approval (0.5.4).** A reviewer's disposable copy lies outside the
 session project, so a shell `workdir` pointing at it used to be classified as "outside the
@@ -207,6 +212,15 @@ Architecture, the full design rationale and every first-party source behind thes
 
 Honesty about what is proven matters more here than polish, because this project has a documented history of documents claiming things that were not true.
 
+- **Current release status (2026-12-27).** **0.5.5** was deployed to DSH **0.4.0-rc.1** and confirmed
+  after a restart: the settings page, the sidebar entry and the project tab worked, and the project
+  tab read this project's `.dsh/workflow.yml` and displayed the effective configuration with no
+  `location` boundary-validation error. GitHub Actions CI run **52071558945** passed on **Node 22**
+  and **Node 24** (Windows). In a normal terminal the user also ran all three UI mutation harnesses
+  on 0.5.5; all three reported CAUGHT — the project-tab harness caught **71/71 killable mutants**
+  (1 declared behaviourally equivalent, 0 missed; 72 defined). These are dated results; run the
+  checks again for a changed surface. Open items are in
+  [docs/ROADMAP.md](docs/ROADMAP.md).
 - **Zero failures is the bar** — run `npm test` (`node run-unit-tests.mjs`) in the environment you are
   judging; this page does not restate today's pass count. The skips are environment-gated, not
   failures: the Windows-only `SIGTERM` case always skips, and the DSH sandbox adds the cases that need a
@@ -217,8 +231,16 @@ Honesty about what is proven matters more here than polish, because this project
   they are not restated here.**
 - **Mutation testing** is the layer that shows the tests have teeth: the mutation harnesses inject defects and require the suite to go red, then restore sources byte-for-byte (the governance harness instead runs every mutant in a throwaway copy, so no mutant is ever written into the canonical `lib/`; it still takes the shared lock and verifies `lib/tools.js` and `lib/advance.js` byte-for-byte). They must never be run concurrently — a shared lock refuses the second. They capture their child's output through temp files (`tooling/child-output.mjs`), not a pipe, so the constraints, approval, governance, verification, work-unit and state harnesses run **inside the DSH Windows sandbox**. The settings-page, panel and project-tab harnesses additionally run the Chromium layout test; the sandbox cannot launch that browser, so an in-sandbox run of those three hits an environment failure — not a caught mutant — and they need a normal terminal. The lock probe (`tooling/mutation-check-lock-probe.mjs`) prints `NOT RUN` and exits **2** in-sandbox **unless `DSH_WORKFLOW_SANDBOX=1` is set** — with the flag its mutants run and are caught, exit 0. The three UI harnesses refuse the same way, whatever the flag, when the browser cannot start: `NOT RUN`, exit **2**. Exit 2 is documented as not a pass.
 - **This tree was reconstructed on 2026-10-25, not restored from git.** A `workflow_review` reviewer created a directory junction to the workspace and ran a recursive delete; it took git history, the `.dsh` state and the uncommitted work. The checkout was rebuilt by decompressing the 57 workspace session logs and replaying every successful `write`/`edit` onto the 0.2.0 tree between the 0.2.0 commit and the incident, with CRLF normalised first, and the P0 review-isolation patch merged back with `git apply --3way`. **That is reconstruction by evidence, not a byte-for-byte git restore.** The full inventory, the verbatim P3-1 probe results and the corrected handoff facts are in [docs/RECOVERY.md](docs/RECOVERY.md); the junction facts are in [docs/PITFALLS.md](docs/PITFALLS.md).
-- **`verification.policy` defaults to `off`.** The feature does nothing until it is enabled; the report is informational only. Do not read the class/depth table as active behaviour.
-- **Deployment cannot be completed by an agent on its own.** `sync-to-profile.mjs` is still refused as an opaque script, and the self-deployment exemption — which covers file tools carrying explicit paths — cannot authorise its own **first** deployment, because the copy that is running predates the exemption. A first deployment needs an out-of-band copy performed by a human, or by a session the gate does not govern.
+- **`verification.policy` defaults to `off`.** Under `off`, class/depth reporting is informational and
+  changes nothing about what runs. `advisory` resolves and reports without refusing a contradicted
+  declaration; `enforced` refuses one and may ask the user to confirm an override. Do not read the
+  class/depth table as active behaviour under `off`.
+- **Deployment scripts are not exempt; per-file deployment is.** `sync-to-profile.mjs` is still
+  refused as an opaque script. The self-deployment exemption covers file tools carrying explicit
+  destinations inside the plugin's own package, and the running 0.5.5 copy contains it (it shipped
+  in 0.2.0 and was deployed with 0.3.0), so later per-file deployments from the session project
+  into that package are authorised with an audit record. A host still running a pre-exemption copy
+  still needs one out-of-band full copy, performed by a human or a session the gate does not govern.
 
 The unverified and deliberately-unimplemented items are listed in **[docs/ROADMAP.md](docs/ROADMAP.md)** rather than implied to work.
 
@@ -232,10 +254,9 @@ Each document has exactly one job.
 | [docs/USAGE.md](docs/USAGE.md) | **For users.** The four-step start, the three surfaces, the nine phases, the FAQ. |
 | [docs/DESIGN.md](docs/DESIGN.md) | **Why it is built this way.** Design decisions and the first-party sources behind them. |
 | [docs/PITFALLS.md](docs/PITFALLS.md) | **What went wrong.** Every hard-won trap, with the root cause and the fix. |
-| [docs/RECOVERY.md](docs/RECOVERY.md) | **How this tree was rebuilt.** The 2026-10-25 incident, the replay method, the corrected handoff facts and what remains unverified. |
+| [docs/RECOVERY.md](docs/RECOVERY.md) | **Historical incident record (frozen).** The 2026-10-25 data-loss incident, the replay method, and what the reconstruction can and cannot claim. Current status is in ROADMAP.md. |
 | [docs/TESTING.md](docs/TESTING.md) | **How to verify a change.** The six verification layers and the depth policy. |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | **What is not done.** Unverified items, deliberate non-implementations, known debts. |
-| [docs/HANDOFF-STATE.md](docs/HANDOFF-STATE.md) | **Where the last session stopped.** Why work stopped, what was deliberately left stale, the known minors, the open decisions and the next three actions. Written at the end of a session, **never** a reviewed artefact: it is not declared in any review, so writing it stales nothing. |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | **Current status and open items.** What is verified now (2026-12-27, 0.5.5), what remains unverified, deliberate non-implementations and known debts. |
 | [CHANGELOG.md](CHANGELOG.md) | User-visible changes, newest first. |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | What must run before a change is considered done. |
 

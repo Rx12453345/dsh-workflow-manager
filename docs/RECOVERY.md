@@ -1,12 +1,17 @@
 # Recovery record — 2026-10-25
 
+> **Frozen historical record.** This document records the **2026-10-25** data-loss incident and the
+> recovery method as it happened; later corrections and updates are annotated and dated. It is **not
+> a live status page** — current verified/unverified state belongs in `workflow_status` and
+> [ROADMAP.md](ROADMAP.md).
+
 What happened to this checkout, what was lost, what was rebuilt and how, and what still cannot be
 claimed. Written because the first handoff got its central premise wrong in two places (see §3), and
 because "the tests are green" is not evidence that the tree is the one that was lost.
 
 **Read this with [`docs/TESTING.md`](TESTING.md)** (how to verify) and [`docs/ROADMAP.md`](ROADMAP.md)
-(what remains unverified). The working handoff files (`HANDOFF.md`, `handoff/`) are not tracked and
-are allowed to go stale; this file is the durable record.
+(current status and open items). The working handoff files (`HANDOFF.md`, `handoff/`) are not tracked
+and are allowed to go stale; this file is the durable historical record.
 
 ---
 

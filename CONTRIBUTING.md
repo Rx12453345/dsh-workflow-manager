@@ -158,14 +158,17 @@ see the old behaviour and conclude your fix did not work.
 > session the gate does not govern performing the first copy. A refusal is not a failure to route
 > around; it is an answer.
 >
-> **The first deployment of a change to the exemption itself always needs an out-of-band copy** — the
-> copy currently running the gate predates the exemption, so the gate cannot authorise its own first
-> deployment. This is structural, not a bug.
+> **The running 0.5.5 copy already contains the exemption** (shipped in 0.2.0, deployed with 0.3.0),
+> so per-file writes from the session project into its own installed package are authorised with an
+> audit record. A change to the exemption itself, or a host still running a pre-exemption copy, still
+> needs one out-of-band copy — that is structural, not a bug.
 
-Real-host verification has no automated substitute. Walk the checklists in `docs/ROADMAP.md`
-("Unverified") for the surface you touched — the sidebar panel, the project tab, the settings page.
-**If anything mismatches, bring back the console output and a screenshot.** Offline tests cannot replace
-this step. `tooling/simulate-client-scan.mjs` is a simulation, not the running UI.
+Real-host verification has no automated substitute. Exercise the surface you touched on the real
+host — the sidebar panel, the project tab, the settings page — and record what you actually saw.
+`docs/ROADMAP.md` "Open items" (6) records that the fine-grained 0.4-era checklists were never
+individually walked; no current checklist is implied to have passed. **If anything mismatches, bring
+back the console output and a screenshot.** Offline tests cannot replace this step.
+`tooling/simulate-client-scan.mjs` is a simulation, not the running UI.
 
 ### 4. Independent review
 
@@ -269,7 +272,6 @@ ask for a differently shaped action.
 | `docs/PITFALLS.md` | what went wrong, with root cause and fix |
 | `docs/TESTING.md` | how to verify, layer by layer |
 | `docs/ROADMAP.md` | what is not done |
-| `docs/HANDOFF-STATE.md` | where the last session stopped; written at session end and **never** declared in a review |
 | `CHANGELOG.md` | user-visible changes |
 | `CONTRIBUTING.md` | this file: what must run before "done" |
 
@@ -287,17 +289,12 @@ So either **scope each documentation edit to the feature that owns the file**, o
 the earlier feature** and expect its PASS to go stale. Do not edit the evidence, and do not try to make
 `record-review` accept a verdict the bytes no longer match.
 
-**One document is deliberately exempt: `docs/HANDOFF-STATE.md`.** It is written at the end of a session
-and is **never** declared in a review's `changed_files` (constraint C002). Staleness comes from the
-fingerprint, which covers only declared files, so a tracked document that is never declared costs one
-commit and no re-review — while declaring it would stale every feature whose review had covered it, and
-the document's whole purpose is to be writable after the last review without triggering that.
-
 ### Found a code defect while documenting? Report it, don't fix it
 
 A documentation change that also edits code is an unreviewed code change wearing a docs badge. Report the
-defect — with the file, the line, and the reproduction — in the pull request or in `docs/ROADMAP.md`
-("Known defects and debts"), and let a change that can be classified and reviewed carry the fix.
+defect — with the file, the line, and the reproduction — in the pull request or in
+`docs/ROADMAP.md` ("Open items" / "Known debts and deliberate non-implementations"), and let a
+change that can be classified and reviewed carry the fix.
 
 The same discipline applies to a defect you find in a *document*: name the document, the line and what it
 claims versus what is true, rather than quietly fixing one copy while another copy stays wrong. Two

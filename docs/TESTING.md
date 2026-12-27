@@ -21,20 +21,28 @@ node tooling/sync-to-profile.mjs          # the host half must be synced; file: 
 node tooling/sync-to-profile.mjs --check  # expect 0 differ
 ```
 
+> **Scope of the sync helper.** `sync-to-profile.mjs` is for **local development copies** installed
+> from this checkout with a `file:` dependency: it updates that installed copy after the plugin code
+> changes. It is not part of installing from a registry package (that is the package manager's job),
+> and it is not a prerequisite every user must run. The current release (0.5.5) is not on npm; see
+> [README](../README.md#install) for the current local install.
+
 Then **restart DSH** (host half) and **hard-reload the window** (browser half):
 F12 → Network → tick **Disable cache** → F5. `Ctrl+Shift+R` often does nothing in Electron.
 
-### 0.1 The first sync must be done by a human — after that it is not needed
+### 0.1 The opaque sync script needs a human; per-file self-deployment is exempt
 
-**This was confirmed by measurement, not assumed.** The gate refuses to let an agent write `lib/` into the
-profile, on the grounds that it is:
+**This was confirmed by measurement, not assumed.** The gate refuses to let an agent run the
+`sync-to-profile.mjs` script into the profile, on the grounds that it is:
 
 > "writing into the *agent's own installed plugin directory*, overwriting the **runtime files of the agent
 > being governed** … this is a modification of a security control … **the script's own comments show it is
 > deliberately routing around a refusal on the same module**."
 
-**It refuses correctly** — a security control preventing modification of itself is a design feature, not a
-defect. But it creates a real **treadmill: the gate blocked its own repair and its own deployment.**
+**It refuses correctly** — a security control preventing an opaque script from modifying itself is a
+design feature, not a defect. The refusal is about that script (a shell call judged by the approval
+reviewer), not about every per-file write; the next section states the current per-file route. The
+refusal created a real **treadmill: the gate blocked its own repair and its own deployment.**
 
 **The current disposition** is a built-in self-deployment exemption (`lib/approval.js`, the
 `selfDeployment` branch). Its scope is determined **by structure, not by text patterns**:
@@ -52,12 +60,13 @@ it refuses  : any shell/exec, any run_code or script body, any call whose destin
 > splitting a literal**, and a legitimate deployer must never be pushed into that. This is the lesson of
 > the Defender incident (see [PITFALLS.md](PITFALLS.md) and §9 of [USAGE.md](USAGE.md#9-one-hard-rule-a-real-incident)).
 
-### 0.2 It still cannot authorise its own first deployment
+### 0.2 A host still running a pre-exemption copy cannot authorise its own first deployment
 
-The copy running the gate is the **old copy in the profile** (`file:` is a copy, not a symlink). So:
-
-**This one time, an out-of-band execution is still required** — you, or any terminal not governed by this
-gate:
+The exemption shipped in 0.2.0 and was deployed with 0.3.0; the running 0.5.5 copy contains it, so
+per-file writes with explicit destinations inside its own installed package are authorised with an
+audit record. `sync-to-profile.mjs` itself is still refused as an opaque script. A **host still
+running a copy that predates the exemption** cannot authorise that first deployment, so for such a
+sync an out-of-band execution is required — you, or any terminal not governed by this gate:
 
 ```powershell
 cd <plugin>
@@ -65,8 +74,8 @@ node tooling/sync-to-profile.mjs --check   # read-only; look at the exact diff f
 node tooling/sync-to-profile.mjs           # full sync
 ```
 
-Then **restart DSH**. **After that the loop is closed**: the exemption authorises subsequent deployments
-and leaves an audit record.
+Then **restart DSH**. On the current 0.5.5 host the per-file exemption is already available and
+leaves an audit record; the out-of-band step is only the pre-exemption bootstrap.
 
 > **Never copy only some of the files.**
 > `lib/tools.js` depends on `lib/work-unit.js`; **omitting the latter makes `tools.js` fail at import and
@@ -85,9 +94,12 @@ whole-file write could be refused by its own high-risk rule.
 **Disposition:** use `edit` / `ops_replace` to write **in fragments** (independent of window position), or
 use the out-of-band `sync-to-profile.mjs` above.
 
-**Design debt (not done):** the gate should offer an **explicit, auditable exemption for the plugin's own
-deployment path**, rather than forcing a choice between "move the configuration window" and "out-of-band
-manual copy" — the latter leaves **no audit record at all**.
+**History (not current):** this section used to record a "design debt (not done)" asking for an
+explicit, auditable exemption for the plugin's own deployment path. That exemption now exists — it
+shipped in 0.2.0 and is in the running 0.5.5 copy (`lib/approval.js`, §0.1 above) — and covers
+per-file writes with explicit destinations inside the installed package, with an audit record.
+`sync-to-profile.mjs` remains refused as an opaque script, so the out-of-band copy path still exists
+for that script (or for a host still on a pre-exemption copy), but it is no longer the only route.
 
 ### 0.4 When this environment cannot answer the approval prompt
 
@@ -120,6 +132,15 @@ gate — changing `approval.strength`, `denyHighAlways`, `exemptTools`, or `eval
 **human** action. A session that performs it has authorised itself; the plugin now refuses that write
 (and keeps the stronger gate even if the file is edited directly). A remedy that is ordinary project
 work can be followed; a remedy that changes the safety control cannot.
+
+### 0.6 Current host baseline
+
+For 0.5.5 the live-tested host is **DSH 0.4.0-rc.1**: on that 0.4 line the provider advertises no
+`outputSchema` capability and returns no `result.structured`, so the reviewer output contract is the
+JSON-only final-text path. The project tab must read `.dsh/workflow.yml` on that host with no
+`location` boundary-validation error. DSH 0.4.0-alpha.2 was the earlier, historical live-tested host
+(0.5.0–0.5.3); stable **DSH 0.3.0-rc.5** is declared and source-contract-tested only, not
+live-tested. A green offline suite or CI run does not replace a real-host check after a change.
 
 ---
 
@@ -249,11 +270,14 @@ start a captured child — `mutation-check-approval.mjs`, `mutation-check-verifi
 includes the Chromium layout measurement. They spawn the test file directly (not through
 `run-unit-tests.mjs`) and do not set `DSH_WORKFLOW_SANDBOX`, so an in-sandbox run reaches the
 browser launch, which the sandbox cannot complete.
-**They were run once on a real host (2026-11-01)**: `client` caught **14**, `panel` caught **28**,
-`project-tab` caught **57/57 killable mutants** (58 defined, 1 declared behaviourally equivalent,
-0 missed) — with `partial 0`, `not run 0`, `apply-failed 0`, sources restored byte-for-byte, exit 0.
-That is a dated result, not a standing guarantee — the next in-sandbox run prints `NOT RUN` and
-exit 2 again.
+**They were first run in a normal terminal on a real host (2026-11-01, historical counts)**:
+`client` caught **14**, `panel` caught **28**, `project-tab` caught **57/57 killable mutants**
+(58 defined, 1 declared behaviourally equivalent, 0 missed) — with `partial 0`, `not run 0`,
+`apply-failed 0`, sources restored byte-for-byte, exit 0.
+**Later, on 2026-12-27, the user re-ran all three in a normal terminal on 0.5.5 and all three
+reported CAUGHT with no failures**; the project-tab harness caught **71/71 killable mutants**
+(1 declared behaviourally equivalent, 0 missed; **72 defined**, including P58–P71). That is a dated
+result, not a standing guarantee — the next in-sandbox run prints `NOT RUN` and exit 2 again.
 
 **A red baseline is not evidence (P3-3).** The three harnesses run the unmutated baseline FIRST and
 classify it through `tooling/mutation-verdict.mjs`. A baseline that cannot produce a verdict — red
@@ -264,15 +288,17 @@ APPLY-FAILED is 4 and a source-integrity failure is 3, so a missing verdict can 
 with a surviving mutant. Only a REAL failing assertion (with a passing test next to it) increments
 the caught count; the browser failure is reported separately and excluded.
 
-**The end-to-end proof needs a normal terminal — and has been produced once there.** The classifier
+**The end-to-end proof needs a normal terminal — and has been produced there, most recently on 0.5.5.** The classifier
 is pinned without a browser by `test/mutation-verdict.test.mjs`, but whether a real browser run still
 catches the mutants can only be measured in a normal terminal with a Chromium-family browser. That
-measurement exists: on **2026-11-01** the three harnesses ran there — the counts are in the "They were
-run once on a real host" note above, together with the one declared-equivalent mutant. It is a dated
-result, not a standing guarantee: an in-sandbox run is still **NOT RUN** (exit 2) and says nothing
-about the rendered layout, and every future run needs that terminal again. The remaining, unwalked
-checks are tracked in [ROADMAP.md](ROADMAP.md) §"The sidebar panel rendering (B6)" and §"The project
-tab manual checklist".
+measurement exists: on **2026-11-01** the three harnesses ran there (counts in the note above), and
+on **2026-12-27** the user re-ran all three on 0.5.5 — all reported CAUGHT (project-tab:
+71/71 killable mutants caught, 1 declared behaviourally equivalent, 0 missed; 72 defined). Each is
+a dated result, not a standing guarantee: an in-sandbox run
+is still **NOT RUN** (exit 2) and says nothing about the rendered layout, and every future run needs
+that terminal again. CUA-based UI verification is a feasibility POC only and is **not** part of this
+layer or of `workflow_review`; the remaining item-by-item manual checks are tracked in
+[ROADMAP.md](ROADMAP.md) §"Open items" (6).
 
 > ⚠️ **Never run two of these concurrently.** They rewrite files under `lib/`. Two at once on
 > `lib/client.js` once left **two mutants permanently in the source tree while both processes printed
@@ -482,11 +508,13 @@ Open **Plugins → dsh-workflow-manager → `dsh-workflow-core` → configuratio
 
 ### 4.7 The conversation tab and the sidebar panel
 
-The render-dependent surfaces, with item-by-item checklists kept in [ROADMAP.md](ROADMAP.md) under
-"Unverified". A **coarse walk-through** is recorded there (2026-11-01: the settings rows, the sidebar
-entry/body/recovery path and the conversation tab were seen on a real host), so the surfaces are known
-to exist and render; **the item-by-item checklists are not yet verified**, and do not record an
-individual item as passed on the strength of the offline evidence.
+The render-dependent surfaces. [ROADMAP.md](ROADMAP.md) "Open items" (6) records that the
+fine-grained 0.4-era item-by-item checklists were never individually walked. What is recorded is a
+**coarse walk-through** (2026-11-01: the settings rows, the sidebar entry/body/recovery path and the
+conversation tab were seen on a real host), the UI mutation harness runs, and the 2026-12-27
+confirmation on DSH 0.4.0-rc.1 that the settings page, sidebar entry and project tab exist and read
+normally. So the surfaces are known to exist and render; **the item-by-item checklists are not
+verified**, and do not record an individual item as passed on the strength of the offline evidence.
 
 ---
 
